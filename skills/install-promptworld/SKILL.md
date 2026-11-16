@@ -1,9 +1,11 @@
 ---
 name: install-promptworld
-description: "WHAT: the deploy WIZARD for PromptWorld — YOU (the agent) build the docker image and boot a container running the whole system (the Engineer-CEO that has every skill + a native subagent per component type, the 8 PromptGym specialist agents, the assistant-ui chat + Monaco file explorer + an embedded terminal), find the Claude credentials on THIS machine, copy them into the container at boot, and then just hand the user a URL. WHEN: when the user wants to install / run / launch / boot / spin up / deploy PromptWorld, or says 'set up promptworld', 'start promptworld', 'boot the promptworld container' (any of)."
+description: "WHAT: build and boot the PromptWorld container and hand back a URL. WHEN: the user wants PromptWorld installed, launched or deployed."
 ---
 
 # install-promptworld — the agent's deploy how-to
+
+**In full:** WHAT: the deploy WIZARD for PromptWorld — YOU (the agent) build the docker image and boot a container running the whole system (the Engineer-CEO that has every skill + a native subagent per component type, the 7 PromptGym specialist agents, the assistant-ui chat + Monaco file explorer + an embedded terminal), find the Claude credentials on THIS machine, copy them into the container at boot, and then just hand the user a URL. WHEN: when the user wants to install / run / launch / boot / spin up / deploy PromptWorld, or says 'set up promptworld', 'start promptworld', 'boot the promptworld container' (any of).
 
 YOU (the agent reading this) do the ENTIRE deploy. The user fills in NOTHING and runs NOTHING — when
 you finish, you hand them ONE URL to open. There are no placeholders, no bind mounts, no `-e` flags,

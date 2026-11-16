@@ -1,9 +1,11 @@
 ---
 name: wield-the-tome
-description: "WHAT: how a PromptWorld wizard WIELDS the SkillTome — consult the author's tome (which framework fits this task?), route through a framework's volume row, run the skill2framework chapter chain on something you built, and FOLD the finished framework into a tome (a code op, skilltree fold). WHEN: when a task smells like an existing framework might cover it; when a build is finished and should become a chapter; when the user mentions the tome, the nomicon, folding, a volume, or 'which of my frameworks fits this' (any of)."
+description: "WHAT: consult the author's skill tome and fold finished frameworks into it. WHEN: a task might fit an existing framework or a build is finished."
 ---
 
 # wield-the-tome — the SkillWizard's core move
+
+**In full:** WHAT: how a PromptWorld wizard WIELDS the SkillTome — consult the author's tome (which framework fits this task?), route through a framework's volume row, run the skill2framework chapter chain on something you built, and FOLD the finished framework into a tome (a code op, skilltree fold). WHEN: when a task smells like an existing framework might cover it; when a build is finished and should become a chapter; when the user mentions the tome, the nomicon, folding, a volume, or 'which of my frameworks fits this' (any of).
 
 PromptWorld is **the first SkillWizard**: an app whose agents wield the **SkillTome** — the
 author's overall corpus, a SkillTree whose **volume** nodes hold **frameworks** (chapters) as

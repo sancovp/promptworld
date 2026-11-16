@@ -9,5 +9,10 @@
   },
   "enabledPlugins": {
     "doc-mirror@doc-mirror-marketplace": true
-  }
+  },
+  "env": {
+    "SLASH_COMMAND_TOOL_CHAR_BUDGET": "5000000"
+  },
+  "skillListingBudgetFraction": 1,
+  "skillListingMaxDescChars": 100000
 }
