@@ -1,7 +1,5 @@
 /**
- * automationsApi — client for PromptWorld's CRONS + per-agent HEARTBEAT (V2 (f)). These are a thin
- * layer over CAVE's REAL automation engine (the server reuses `pw.automation_registry` + CAVEAgent's
- * 60s Heart tick that fires due CronAutomations). An automation = a prompt fired at a target agent on
+ * automationsApi — the schedules and each agent's heartbeat (server/promptworld_automations.py). An automation = a prompt fired at a target agent on
  * a schedule (default interval "every:N"); firing POSTs to the agent's own endpoint (a real turn).
  */
 export interface Automation {

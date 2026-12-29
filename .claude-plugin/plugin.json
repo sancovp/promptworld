@@ -1,8 +1,17 @@
 {
   "name": "promptworld",
-  "version": "1.0.0",
-  "description": "PromptWorld — the first SkillWizard: an Archwizard that has every skill plus a native subagent per component type (skill / mcp / harness / operating_system / prompt / team / cave_team / workflow), and 8 PromptGym wizard AIOS agents, that compile / compose / publish prompt systems through the SkillTome (legacy name: nomicon). Bundles the install-promptworld deploy wizard (the agent builds the docker image, boots the container running the Archwizard + PromptGym + the assistant-ui chat / Monaco file explorer / embedded terminal, copies the Claude creds in, and hands the user one URL), wield-the-tome (the SkillTome ops), compile-a-world (the meta-compiler skill — the tome folds on itself), and ingest-into-tome-app.",
+  "version": "2.3.0",
+  "description": "PromptWorld — a workshop of agents that make the parts of Claude Code systems: you talk to the Archwizard, who builds skills, MCP servers, prompts, harnesses, teams, workflows and AI operating systems itself or hands them to a wizard for each craft, consults your SkillTome before making anything new, and has each craft research what it makes. Install it with the install-promptworld skill: the agent builds the image, starts the container and hands you one address.",
   "author": {
     "name": "Isaac Rubin"
-  }
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": [
+    "agents",
+    "claude-code",
+    "skills",
+    "mcp",
+    "teams",
+    "workbench"
+  ]
 }

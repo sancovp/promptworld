@@ -1,175 +1,109 @@
 # PromptWorld
 
-**PromptWorld is a Claude-Code-native app for building Claude-Code-native software — the first
-SkillWizard: an app whose agents wield the SkillTome.**
+**A workshop of agents that make the parts of Claude Code systems, over your own SkillTome.**
 
-You chat with one agent — the **Archwizard** — and it builds the primitive component types that
-make up any Claude Code system (skills, MCP servers, prompts, harnesses, teams, workflows, operating
-systems), itself or by delegating to a wizard for each craft. It runs as a single web app: a
-chat + a live file workbench + dashboards, served from one container.
+You talk to one agent, the **Archwizard**. It builds skills, MCP servers, prompts, harnesses, teams, workflows and whole AI
+operating systems — itself, or by handing the work to a wizard who knows that one craft. Before it makes anything it can ask
+your tome, the book of what you have already made, and a finished thing can go back into it. It is one web page, served from
+one container on your machine.
 
-PromptWorld is a **worked example of an app built over a tome** ("nomicon" is the legacy name). Every
-agent loads the **doc-mirror plugin** plus the **SkillTome system** (`agent-skilltree` — the tome
-bind/projection ops; the `skill2framework` package — the chapter-rung glue; the `skill2framework` chain at
-`/opt/skill2framework`; the author tome at `/opt/tome` on dev builds), so the whole app carries the
-ladder for turning a component into an AIOS into a framework (a **chapter**) and **folding it into the
-tome** — see the `wield-the-tome` skill. PromptWorld can **inspect its own structure** and explain, as
-a living example, how an app like it is built. It is also the **meta-compiler of patterns** (the
-`compile-a-world` skill): it treats every `*World` — JobWorld, GameWorld, HealthWorld, PromptWorld —
-as a named architecture pattern (a *World = a sim: a team-leader + specialists + a domain + a driver),
-so an agent can reuse a pattern or combine them into a new World/app and fold it up the tome ladder.
-(`*World` is a CAVE-fork *resemblance*, a way of doing this — not a rigid type; there is no
-push-button general generator yet, by design.)
+## Install
 
----
-
-## Quickstart
-
-PromptWorld ships as a Docker image built from the monorepo. From the app directory:
+From Claude Code, add this repository as a plugin and say *"install PromptWorld"*: the `install-promptworld` skill has your
+agent build the image, start the container, try it and give you the address. By hand:
 
 ```bash
-cd application/promptworld
-
-# 1. Build the image (stages promptworld + the doc-mirror plugin + cave + sdna + the SkillTome
-#    system [skill2framework pkg + skill2framework chain + tome], builds the SPA in-layer)
+export MINIMAX_API_KEY=...            # the default provider's key; or sign in with Claude later, in the page's terminal
 bash deploy/build.sh build
-
-# 2. Boot a container on host port 3858 (mind_of_god-safe: create -> docker cp creds -> start)
-#    REQUIRES the provider key in your env so the agents can run:
-export MINIMAX_API_KEY=...          # the MiniMax-M3 key the agents authenticate with
-bash deploy/build.sh boot 3858
-
-# 3. Smoke-test it end-to-end from inside the container (health, SPA, a real CEO reply, a subagent build)
-bash deploy/build.sh e2e
-
-# stop
-bash deploy/build.sh stop
+bash deploy/build.sh boot             # prints http://localhost:3858/?key=…
+bash deploy/build.sh test             # tries it: the page, the agents, a turn, a piece of work handed on
 ```
 
-Then open `http://localhost:3858`.
+It listens to this machine alone, and opens with the key in that address.
 
-**Auth model.** The agents run on **MiniMax-M3** (`Minimax-M3[1m]`, base URL `https://api.minimax.io/anthropic`).
-The key is passed into the container at boot as `MINIMAX_API_KEY` and exported as `ANTHROPIC_AUTH_TOKEN`.
-A Claude subscription credential is *also* copied in (for the embedded terminal), but the agent turns use
-the MiniMax provider token, not OAuth.
+## What you get
 
----
+| page | what it is |
+|---|---|
+| **Main** | the Archwizard, beside a file workbench on the instance's own folder |
+| **Specialist** | one wizard at a time, in conversations of its own, with the workbench and its craft's panels |
+| **Group** | several of them side by side, in layouts you name and keep; and the lead's team at work on one task |
+| **Crons** | prompts sent to an agent on a schedule, and each agent's heartbeat |
+| **Gym** | specs of what you want to exist, or to know why it cannot yet; the wizard whose craft it is researches them, once or on a schedule, and writes papers of what it proved |
+| **Courses** | the frameworks of your tome, read and followed step by step beside the Archwizard |
 
-## What's inside (the architecture)
+Beside a wizard stand panels of its craft: its skills as Claude Code lists them, its team drawn, its tool servers to be tried by
+hand, and what its judge gave the things it made, once that judge has shown on a trial that its numbers hold. What an agent changes in the files is shown as a difference to keep or put back. In the editor, select lines and ask the
+agent beside you about them, from the menu of the right mouse button.
 
-### The World module — the Archwizard + the eight wizards
+A terminal stands under every page, for `claude auth login` and for work by hand.
 
-PromptWorld's **World module** is the tower that builds things:
-
-- the **Archwizard** (`agents/engineer-ceo.md` — the file keeps its legacy name) — the single agent
-  you chat with; the wizard who wields the tome. It has every skill and one native subagent per
-  component type, so it can build anything itself or delegate.
-- eight **wizard AIOS dirs** under `promptgym/<craft>/`, one per component type. Each is a directory
-  that *codes an agent* (its own `CLAUDE.md` + `.claude/rules` + `.claude/agents`), and each wizard
-  works ONLY in its own directory.
-
-| craft | builds | wizard |
+| craft | the wizard | what it builds |
 |---|---|---|
-| `skill` | a SKILL (lean `SKILL.md` + `resources/`) | Skillwizard |
-| `mcp` | an MCP server (FastMCP tools) | Toolwizard |
-| `prompt` | a prompt / persona (a "guy" in a role) | Promptwizard |
-| `harness` | a harness (sequenced typed outputs across a turn) | Harnesswizard |
-| `team` | a native TeamCreate team on a shared task list | Teamwizard |
-| `cave_team` | a cave-team (programmatic, mixed-model, headless, watchable) | Cave Teamwizard |
-| `workflow` | a deterministic fan-out script (the Workflow tool) | Flowwizard |
-| `operating_system` | an AI OS (a directory + core loop that governs) | Systemwizard |
+| `skill` | Skillwizard | a skill: a lean `SKILL.md` and its resources |
+| `mcp` | Toolwizard | an MCP server |
+| `prompt` | Promptwizard | a prompt or a persona |
+| `harness` | Harnesswizard | a sequence of typed steps an agent is led through |
+| `team` | Teamwizard | a Claude Code team on a shared task list |
+| `cave_team` | Cave Teamwizard | a team run from code, of mixed models, watched as it works ([cave-teams](https://github.com/sancovp/cave-teams)) |
+| `workflow` | Flowwizard | a script that hands work to subagents in phases |
+| `operating_system` | Systemwizard | an AI operating system: a folder an agent lives in, with a loop that governs it |
 
-The shared, re-skinnable world description lives in `promptgym/world-context.md`; the shared global agent
-context in `promptgym/global-context.md`.
+## Make it yours
 
-### The tome ladder (what makes PromptWorld a SkillWizard)
+**The directory codes the agent.** A wizard is a folder, `promptgym/<craft>/`; edit its `CLAUDE.md` in the workbench and you
+have edited the wizard. `promptgym/agent_personas.json` names the agents: add a line and a folder, and there is another one.
+`promptgym/archwizard.md` is the lead, `promptgym/world-context.md` the world they share. So a folder with a roster, a lead,
+some wizards and a settings file is an app of its own, on the same program:
 
-Every PromptWorld agent loads the **doc-mirror plugin** plus the **tome ops**, which carry the rungs:
-
+```bash
+python3 -m server --dir <that folder>
 ```
-component  ->  AIOS  ->  framework (chapter)  ->  fold-into-tome  ->  app (SkillWizard)
+
+An author's own wizard, over the book of what they have made, is such a folder too: ask the Archwizard for one, or run
+`skills/fill-out-for-an-author/fill_out.py <tome.config.json> <an empty folder>`.
+
+`--new --dir <an empty folder>` lays a new instance out first. Choose one with no Claude Code skills, subagents,
+commands or workflows in a `.claude/` above it: Claude Code would give them to every agent, so no turn is had there.
+
+Settings stand in the instance's `promptworld.json` or in the environment, which wins. `python3 -m settings` lists them all.
+
+| setting | variable | what it is |
+|---|---|---|
+| `model` | `PROMPTWORLD_MODEL` | the model of every agent |
+| `base_url` · `token` | `PROMPTWORLD_BASE_URL` · `PROMPTWORLD_TOKEN` or `MINIMAX_API_KEY` | the provider; with no token, the login Claude Code has |
+| `host` · `port` · `key` | `PROMPTWORLD_HOST` · `PORT` · `PROMPTWORLD_KEY` | where it listens, and the key it asks for; a key is needed to listen beyond this machine |
+| `claude` | `PROMPTWORLD_CLAUDE` | the Claude Code that runs the turns; unset, the newer of the one on the path and the one the Agent SDK brings |
+| `workspace` · `data` | `PROMPTWORLD_WORKSPACE` · `PROMPTWORLD_DATA` | what the workbench shows, and where records are kept |
+| `tome` | `SKILLTOME_CONFIG` | the tome the agents wield: SkillTome's `tome.config.json` |
+| `plugins` | `PROMPTWORLD_PLUGINS` | the Claude Code plugins each agent loads. What a plugin's hooks say is sent to the provider with every turn: look at one before you name it |
+| `tools` | | the tool servers (MCP) an agent has; a key in it is written `$NAME` and read from the environment |
+| `turn_seconds` | `PROMPTWORLD_TURN_SECONDS` | how long a turn may take |
+
+## From another program
+
+```bash
+export PROMPTWORLD_URL=http://127.0.0.1:3858 PROMPTWORLD_KEY=...
+python3 promptworld_client.py agents
+python3 promptworld_client.py ask "a skill that reads a CSV" --of skill
+python3 promptworld_client.py how "$(python3 promptworld_client.py team "a skill and the MCP server it calls" --with skill,mcp)" --wait
 ```
 
-as real skills/CLIs (`make-ai-operating-system`, the `skill2framework` chain, `skilltree fold` /
-`skilltree project` (the tome bind + flat-projection ops; `nomicon-atomize` is the legacy projector),
-`ship-a-plugin`, `wield-the-tome`, and the app-rung skill `ingest-into-tome-app`). Ask the Archwizard
-*"how is PromptWorld built / what is the tome"* and it inspects its own dirs and explains itself as
-the example.
+It is one file and needs nothing but Python; `PromptWorld(url, key)` in it gives the same as calls. What is asked this way stands
+in the agent's window on the page, like any conversation.
 
-### The web app (the SPA)
+## How it works
 
-Five pages, selected from the left panel:
+Every turn is Claude Code, run headless through the Claude Agent SDK in the agent's own folder with that folder's settings and
+none of yours. The server is a [CAVE](https://github.com/sancovp/cave) application. `DESIGN.md` says what every part is and why.
 
-- **Main** — chat with the CEO + a Monaco file workbench over the app's own dirs + an embedded terminal.
-- **Specialist** — pick one specialist and chat with it in its own window + workbench.
-- **Group** — N specialists side-by-side, colored/relabeled/reordered, with saveable layout templates.
-- **Crons** — scheduled automations (CAVE SDNA cron/interval jobs).
-- **Gym** — the research-layer page (see *Gym module*, below).
-
-### The HTTP API (FastAPI, served with the SPA on `:3858`)
-
-`/api/chat` · `/api/conversations/{alias}[/new|/active|/{session}]` · `/api/files/{tree,read,write,mkdir,rename,delete}`
-· `/api/group-templates` · `/api/automations[...]` · `/api/agents/{alias}/{profile,avatar}` · `/api/departments`
-· `/api/gym-specs[...]` · `/api/config` · `/api/health` · a `/ws` stream + an embedded-terminal websocket.
-
----
-
-## The doc-mirror plugin (loaded in every agent)
-
-doc-mirror is installed as a first-class Claude Code plugin in the container, two ways at once:
-
-- **SDK agents** (the CEO + specialists, driven by `claude_agent_sdk`) load it via the SDK `plugins=` option
-  → `--plugin-dir /opt/doc-mirror-plugin`.
-- **The interactive terminal** loads it from the container's Claude Code config: the image bakes
-  `/home/ceo/.claude/settings.json` (a directory-source marketplace → `/opt/doc-mirror-plugin` +
-  `enabledPlugins`) and runs `claude plugin marketplace add` + `claude plugin install` at build, so a fresh
-  container shows `doc-mirror ✔ enabled` in `claude plugin list` out of the box.
-
-This gives every agent the doc-mirror state machine, the journal/vision/tracker/cursor CLIs, and the
-build-and-ship skills.
-
----
-
-## Customizing PromptWorld
-
-Everything an agent *is* lives in editable files in this app — editing an agent's dir IS editing that agent:
-
-- **The Archwizard's voice/role** → `agents/engineer-ceo.md` (the file keeps its legacy name).
-- **A wizard's behavior** → `promptgym/<craft>/CLAUDE.md` + `promptgym/<craft>/.claude/rules/*.md`.
-- **The shared world** (the current theme is the Wizards' Tower; re-theme freely — Smiths, a crew,
-  etc.) → `promptgym/world-context.md` (one file every agent @-references) + each persona's voice file
-  + `promptgym/agent_personas.json` (the display names/avatars).
-- **The shared global context** → `promptgym/global-context.md`.
-
-The Monaco workbench on the **Main** page is pointed at the app itself, so you can edit these dirs live.
-
----
-
-## Gym module
-
-The **Gym module** is the research layer: a place where the building agents do **research on the things they
-make**, and where you **talk to those agents** in that research context, with dashboards wired up.
-
-You write a **spec** ("I want X to exist, or know why it can't yet"), assign it to a specialist, and give it
-a **cron** schedule. On each fire the specialist **researches the spec in a loop** by dispatching a review
-subagent that **empirically tests** whether the thing works, and writes the result as a **research paper**
-on the spec. You CRUD specs, schedule/stop the research loop, run it on demand, and publish the papers — the
-Gym page (`/api/gym-specs`) is the dashboard. (Teams are the one caveat: a team must be run by the
-researcher, so auto-research is disabled for team specs — see the in-app note.)
-
----
-
-## Layout
-
+```bash
+cd frontend && npm ci && npm run build      # the page
+python3 -m server                           # needs tmux on the path; serves this folder on http://localhost:3858
+python3 -m pytest tests                     # asks no model anything
 ```
-application/promptworld/
-  agents/engineer-ceo.md         the Archwizard persona (legacy filename)
-  promptgym/<craft>/             the eight wizard AIOS dirs (skill, mcp, prompt, harness, team, cave_team, workflow, operating_system)
-  promptgym/world-context.md     the shared, re-skinnable world
-  promptgym/global-context.md    the shared global agent context
-  server/                        FastAPI server, file API, conversation/group/gym/automation registries
-  frontend/                      the assistant-ui SPA (Main / Specialist / Group / Crons / Gym)
-  p_main_agent.py                ClaudePMainAgent — drives agent turns via claude_agent_sdk (loads doc-mirror)
-  deploy/                        Dockerfile, build.sh (build|boot|e2e|stop), entrypoint.sh, claude-settings.json
-  docs/ context/                 the doc-mirror documentation + journal layer for this app
-```
+
+## Licence
+
+The GNOSYS Personal Builder License, in [LICENSE](LICENSE): free to run, change and share for yourself and inside your own
+organization; selling it or running it as a service needs a separate licence.

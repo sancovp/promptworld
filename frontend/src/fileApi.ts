@@ -17,7 +17,7 @@ async function jsonOrThrow(r: Response, what: string) {
     } catch {
       /* ignore */
     }
-    throw new Error(detail);
+    throw Object.assign(new Error(detail), { status: r.status });
   }
   return r.json();
 }
@@ -30,15 +30,28 @@ export async function readFile(path: string): Promise<{ path: string; content: s
   return jsonOrThrow(await fetch("/api/files/read?path=" + encodeURIComponent(path)), "read");
 }
 
-export async function writeFile(path: string, content: string): Promise<{ ok: boolean; path: string; bytes: number }> {
+/** Writes a file. With `was`, the text it had when it was read, the server refuses (409) when another wrote it meanwhile. */
+export async function writeFile(path: string, content: string, was?: string): Promise<{ ok: boolean; path: string; bytes: number }> {
   return jsonOrThrow(
     await fetch("/api/files/write", {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path, content }),
+      body: JSON.stringify({ path, content, was }),
     }),
     "write",
   );
+}
+
+/** Makes an empty file; false when something stands there already, which is left as it is. */
+export async function createFile(path: string): Promise<boolean> {
+  const r = await fetch("/api/files/write", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path, content: "", new: true }),
+  });
+  if (r.status === 409) return false;
+  await jsonOrThrow(r, "create");
+  return true;
 }
 
 export async function makeDir(path: string): Promise<{ ok: boolean; path: string; type: string }> {

@@ -4,7 +4,7 @@
  * WHY: the 3-page layout (Main / Specialist / Group) mounts and UNMOUNTS chat windows as
  * the user switches pages. If each AgentWindow held its own React state (the old gallery
  * design), switching pages would WIPE that agent's history, and an agent that streams while
- * its window isn't mounted (e.g. the CEO dispatching a specialist while you're on Main) would
+ * its window isn't mounted (a schedule's turn, say) would
  * silently drop events. So the live stream-folding + message history live HERE, once per
  * alias, independent of which window/page is mounted. AgentWindow becomes a stateless VIEW.
  *
@@ -15,8 +15,10 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { ThreadMessageLike } from "@assistant-ui/react";
 import { subscribe } from "./agentBus";
+import { LEAD } from "./agents";
+import { sayToRun, whoIn } from "./teamRunsApi";
 import { emptyAssistant, reduceEvent, type AssistantAcc } from "./eventMapping";
-import { newConversation, setActiveConversation, getTranscript, type Conversation } from "./conversationsApi";
+import { listConversations, newConversation, setActiveConversation, getTranscript, type Conversation } from "./conversationsApi";
 
 export interface AgentChatState {
   messages: ThreadMessageLike[];
@@ -28,9 +30,14 @@ interface AgentInternal {
   acc: AssistantAcc; // the in-flight assistant turn accumulator
   asstId: string | null; // id of the in-flight assistant bubble (null between turns)
   seq: number;
+  owed: number; // the turns asked for and not ended
+  letBy: number; // of them, those asked for before the window was emptied: what they still say is of another conversation
   listeners: Set<() => void>;
   unsub: () => void;
 }
+
+/** This page among those open, so that it knows its own words when they come back over /ws. */
+const PAGE = Math.random().toString(36).slice(2);
 
 const registry = new Map<string, AgentInternal>();
 
@@ -44,6 +51,20 @@ function emit(it: AgentInternal) {
 
 function onEvent(alias: string, ev: any) {
   const it = ensure(alias);
+  if (ev?.type === "asked") { // what this agent was asked, by a schedule, a caller outside, another page, or its team's lead
+    if (ev.by === PAGE) return; // this page showed its own words as they were sent
+    const asked: ThreadMessageLike = { role: "user", id: `u-${alias}-${it.seq++}`, content: [{ type: "text", text: ev.text ?? "" }] };
+    it.owed++;
+    it.state = { messages: [...it.state.messages, asked], isRunning: true };
+    emit(it);
+    return;
+  }
+  const ends = ev?.type === "result";
+  if (ends) it.owed = Math.max(0, it.owed - 1);
+  if (it.letBy) {
+    if (ends) it.letBy--;
+    return;
+  }
   // start a fresh assistant bubble at the beginning of each turn (after a prior result)
   if (it.asstId === null) {
     const id = `a-${alias}-${it.seq++}`;
@@ -66,7 +87,7 @@ function onEvent(alias: string, ev: any) {
   };
   if (ev?.type === "result") {
     it.asstId = null;
-    it.state = { messages: it.state.messages, isRunning: false };
+    it.state = { messages: it.state.messages, isRunning: it.owed > 0 };
   }
   emit(it);
 }
@@ -79,6 +100,8 @@ function ensure(alias: string): AgentInternal {
     acc: emptyAssistant(),
     asstId: null,
     seq: 0,
+    owed: 0,
+    letBy: 0,
     listeners: new Set(),
     unsub: () => {},
   };
@@ -115,6 +138,7 @@ export function setAgentMessages(alias: string, messages: ThreadMessageLike[]): 
 /** LOAD a conversation's messages into the window, resetting the in-flight turn (clean switch). */
 function loadMessages(alias: string, messages: ThreadMessageLike[]): void {
   const it = ensure(alias);
+  it.letBy = Math.max(it.owed, it.state.isRunning ? 1 : 0); // a turn at work when the page was opened is not counted
   it.acc = emptyAssistant();
   it.asstId = null;
   it.state = { messages, isRunning: false };
@@ -146,12 +170,72 @@ export async function resumeConversation(alias: string, conv: Conversation): Pro
   }
 }
 
-/** Post a user turn for `alias` to the right endpoint; the reply streams back over /ws → the
- *  bus → this store. CEO → /api/chat {message}; a gym specialist → /api/gym/{alias} {request}. */
+/** Shows the conversation each agent is in, as it stands, when the page is opened anew; what has come since is kept. */
+export async function showActive(aliases: string[]): Promise<void> {
+  await Promise.all(
+    aliases.map(async (alias) => {
+      try {
+        const active = (await listConversations(alias)).find((c) => c.active);
+        const past = active?.session_id ? await getTranscript(alias, active.session_id) : [];
+        const it = ensure(alias);
+        if (past.length && !it.state.messages.length) loadMessages(alias, past);
+      } catch {
+        /* the window stays empty; the conversation is in its menu */
+      }
+    }),
+  );
+}
+
+/** Hands a person's words to the lead of a run, and shows in the window they were written in what became of them. */
+async function sayTo(alias: string, run: string, text: string): Promise<void> {
+  let became = "The lead hears this at its next step.";
+  try {
+    await sayToRun(run, text);
+  } catch (e: any) {
+    became = e.message;
+  }
+  const it = ensure(alias);
+  it.state = {
+    messages: [
+      ...it.state.messages,
+      { role: "user", id: `u-${alias}-${it.seq++}`, content: [{ type: "text", text }] },
+      { role: "assistant", id: `s-${alias}-${it.seq++}`, content: [{ type: "text", text: became }] },
+    ],
+    isRunning: it.state.isRunning,
+  };
+  emit(it);
+}
+
+/** After the line to the server broke: what was said meanwhile was not heard, and a turn may have ended unseen, so each window
+ *  shows its active conversation as the server has it. */
+export async function showAnew(aliases: string[]): Promise<void> {
+  const own = aliases.filter((a) => !whoIn(a).run); // what was said in a team's run is not read back: its windows keep what they show
+  for (const alias of own) {
+    const it = ensure(alias);
+    it.owed = it.letBy = 0;
+    it.state = { messages: [], isRunning: false };
+    loadMessages(alias, []);
+  }
+  await showActive(own);
+}
+
+/** A message the server did not take is answered here, whatever turn is let by. */
+function refused(alias: string, why: { type: string; is_error: boolean; result: string }): void {
+  const it = ensure(alias);
+  const letBy = it.letBy;
+  it.letBy = 0;
+  onEvent(alias, why);
+  it.letBy = letBy;
+}
+
+/** Sends what the user wrote to an agent; the reply comes over /ws, through the bus, into this store. */
 export async function sendMessage(alias: string, text: string): Promise<void> {
   const t = (text ?? "").trim();
   if (!t) return;
+  const { run } = whoIn(alias);
+  if (run) return sayTo(alias, run, t);
   const it = ensure(alias);
+  it.owed++;
   it.state = {
     messages: [
       ...it.state.messages,
@@ -160,18 +244,16 @@ export async function sendMessage(alias: string, text: string): Promise<void> {
     isRunning: true,
   };
   emit(it);
-  const isCeo = alias === "ceo";
-  const endpoint = isCeo ? "/api/chat" : `/api/gym/${alias}`;
-  const body = isCeo ? { message: t } : { request: t };
+  const lead = alias === LEAD;
   try {
-    await fetch(endpoint, {
+    const r = await fetch(lead ? "/api/chat" : `/api/gym/${alias}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ [lead ? "message" : "request"]: t, by: PAGE }),
     });
+    if (!r.ok) refused(alias, { type: "result", is_error: true, result: `The server refused this (${r.status}).` });
   } catch {
-    it.state = { messages: it.state.messages, isRunning: false };
-    emit(it);
+    refused(alias, { type: "result", is_error: true, result: "The server cannot be reached." });
   }
 }
 

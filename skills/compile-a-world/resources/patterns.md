@@ -1,6 +1,5 @@
 # *World patterns — full anatomy
 
-Grounded in a code-read of the four live systems (the differences were verified, not guessed).
 Each pattern is `{team-leader, specialists, domain, driver, topology, how a new one is made}`.
 
 ---
@@ -42,25 +41,21 @@ Each pattern is `{team-leader, specialists, domain, driver, topology, how a new 
 - **topology**: hierarchy/org — it is **literally a JobWorld fork** (a renamed `(<World>Agent,
   <World>Server)` CAVE-subclass pair; the body is "a company"). Domain hardcoded in the subclass.
 - **how built today**: `instantiate.sh` copies the jobworld-style template + `sed`s only the port +
-  seeds the system state files. **Probably does NOT have its own meta-compiler** (Isaac: "maybe
-  healthworld cant idk") — it's a hand-forked instance.
+  seeds the system state files. It has no meta-compiler of its own.
 
 ## PromptWorld — the reactor / meta
-- **team-leader**: the **Archwizard** (the role once called the CEO / WrightMaster).
+- **team-leader**: the **Archwizard**.
 - **specialists**: the eight **Wizards** — one per Claude-Code component type (skill, mcp, prompt,
   harness, team, cave_team, workflow, operating_system), each a `promptgym/<craft>/` **AIOS dir that codes the
   agent** (its own `CLAUDE.md` + `.claude/`).
-- **domain**: building Claude-Code components and **nomicons** — and, as the meta, building/composing
+- **domain**: building Claude-Code components and **tomes** — and, as the meta, building/composing
   the **other Worlds** as patterns.
-- **driver**: **build requests** — the Archwizard calls the Wizards to work a nomicon together.
+- **driver**: **build requests** — the Archwizard calls the Wizards to work a tome together.
 - **topology**: hierarchy/org, BUT the cleanest substrate: `claude_agent_sdk` per-directory isolated
-  AIOS agents + it **carries the nomicon ladder** + a re-skinnable `world-context.md`. Domain is clean
+  AIOS agents + it **carries the tome ladder** + a re-skinnable `world-context.md`. Domain is clean
   **config**, not a tangled subclass.
-- **the only real difference from the others**: PromptWorld's **team isn't hooked up yet** (the Archwizard
-  doesn't yet *run* the team the way Job/Health/Game leaders do). That is a wiring gap to close, NOT
-  an architectural divide. With the meta-compiler, the Archwizard should run the team.
-- **how built**: a CAVE fork (`PromptWorldAgent(CAVEAgent)` + `PromptWorldHTTPServer`), forked from
-  HealthWorld, then re-based onto the SDK + nomicon. **Is the meta-compiler**: treats all the above as
+- **how built**: a CAVE application (`PromptWorldAgent(CAVEAgent)` + `PromptWorldHTTPServer`) that serves any instance
+  folder: a roster file, a leader's persona, a folder for each specialist, a settings file. **Is the meta-compiler**: treats all the above as
   patterns; can build them as AIOS+Teams variants, compose into apps, publish.
 
 ---
@@ -79,12 +74,10 @@ Each pattern is `{team-leader, specialists, domain, driver, topology, how a new 
 - `driver` (real-world automation events | internal game loop | records/stats | build requests)
 - `dashboard` + `deploy`
 
-## The honest gaps (state IS vs VISION when you build)
-- There is **no general \*World generator** — only per-World ones (`gameworld-generator` real for
-  mechanics; Job/Health `instantiate.sh` = copy+sed). Building a real one ("combine the knowledge into
-  something new") is the objective, not a thing that exists.
-- The nomicon **app-rung** (`ingest-into-nomicon-app`) orchestrates ingest→convert→agentify but its
-  **STAGE-3 app-boot is UNPROVEN at scale** (E2E only on a toy single-AIOS). Prove it before relying on it.
-- Job/Health bake the domain into a Python subclass (not config); GameWorld parameterizes mechanics
-  not domain. A clean compiler should emit **config-driven** Worlds (PromptWorld's shape), not more
-  tangled subclasses — but that is a design choice to confirm with Isaac, not a settled fact.
+## What a new World is made with
+- **PromptWorld's shape** — a folder of configuration served by the same program — is the first choice: nothing of the
+  domain goes into Python. JobWorld and HealthWorld hold their domain in a Python subclass; GameWorld's generator sets the
+  mechanics and copies the domain. There is no button that makes any World from a sentence: you combine, by hand, what
+  these teach.
+- **`ingest-into-tome-app`** makes such a folder out of a Claude Code directory that already exists.
+- **`gameworld-generator`** (a skill of this app) makes a GameWorld from a mode's configuration.

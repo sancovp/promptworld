@@ -1,4 +1,8 @@
+# what an instance writes as it runs
 .promptworld/
+/promptworld.json
+promptgym/*/.claude/agents/universal-worker.md
+# what tools write
 __pycache__/
 *.pyc
-compiled/
+.pytest_cache/

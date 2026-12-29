@@ -1,0 +1,9 @@
+{
+ "app/promptgym/": "each folder is a wizard: its CLAUDE.md is the agent, its .claude and its empty folders are where it works",
+ "app/design/agents.md": "a page of the design",
+ "app/skills/gameworld-generator/": "a skill the program ships, with the agents it lays out",
+ "packages/cave-teams/cave_teams/wos_template/": "a template cave-teams ships, with the agents it lays out",
+ "plugins/cave-teams/": "a plugin the agents load, its skills among it",
+ "plugins/skilltome/": "a plugin the agents load, its skills among it",
+ "plugins/paia-base-kit/": "a plugin the agents load, its skills among it"
+}

@@ -34,8 +34,8 @@ const SyntaxHighlighter = makePrismLightSyntaxHighlighter({ style: oneDark });
 const MarkdownText = makeMarkdownText({ components: { SyntaxHighlighter } });
 
 export function Thread({
-  placeholder = "Message the engineer-CEO…",
-  emptyText = "Talk to your engineer-CEO.",
+  placeholder = "Message the Archwizard…",
+  emptyText = "Talk to the Archwizard.",
 }: {
   placeholder?: string;
   emptyText?: string;

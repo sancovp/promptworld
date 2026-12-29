@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 
 /**
- * agentProfiles — the per-agent PROFILE (V2 (a)(b)): customizable DISPLAY NAME + AVATAR, fetched
+ * agentProfiles — an agent's display name and picture, fetched
  * from /api/agents/{alias}/profile and cached in a small useSyncExternalStore store so that saving
  * a profile re-renders EVERY header showing that agent (Main + Specialist + Group, the selector).
  *

@@ -47,7 +47,7 @@ a guy's `ComboPotentials` and an OS's core loop, different grain).
 **How you CRITIQUE a harness:** Is every step ONE typed output? Is the order a real dependency-DAG
 (not a flat list that lets an early step destroy a later step's ground)? Is there reprompting between
 steps (the forcing), or does it just list steps? Is "stuck" a defined transition? (Method: the
-`how-to-make-a-harness` resource in `doc-mirror-prompts`; harnesses are ladder-level-3 of the
+`how-to-make-a-harness` resource in `doc-mirror-prompts`, where that skill is loaded; harnesses are ladder-level-3 of the
 guarantee stack — prompt → hook → harness → context-eng.)
 </expertise>
 

@@ -1,70 +1,34 @@
 #!/usr/bin/env python3
-"""
-ClaudePMainAgent — a **claude_agent_sdk**-backed main_agent (drop-in for CAVE's tmux CodeAgent).
+"""ClaudePMainAgent — one agent whose every turn is a headless Claude Code run, through the Python `claude_agent_sdk`.
 
-This is the CEO/`*Gym` chat substrate. It was previously a hand-rolled `claude -p` subprocess
-(build argv → pipe stdin → parse NDJSON → scrub env); it is now built on the official Python
-**claude_agent_sdk** (`query` + `ClaudeAgentOptions`), which reifies exactly that machinery and —
-critically — gives first-class **agent isolation** via `setting_sources`.
+It stands in the place CAVE gives a server's main agent and answers the same calls (`session_exists`, `create_session`,
+`send_keys`, `capture_pane`, `send_and_wait`, `compact`), so the lead and every wizard run on one class.
 
-It satisfies the SAME method surface the server + PromptGym depend on (CAVE's CodeAgent surface):
+THE DIRECTORY CODES THE AGENT. A turn runs with `cwd` its folder and `setting_sources=["project"]`, so Claude Code reads
+that folder's `CLAUDE.md` and `.claude/` and nothing of the user's own `~/.claude`. What every agent is told besides is
+`PROMPTWORLD_CONTEXT_BLOCK`; the lead adds its persona (`append_system_prompt`).
 
-    session_exists() -> bool
-    create_session() / spawn_agent() -> bool
-    send_keys(*sequence) -> bool        # str = prompt chunk; "Enter" = flush => run a turn; float ignored
-    capture_pane(history_limit=5000) -> str
-    send_and_wait(prompt, timeout=None, on_event=None) -> str   # SYNC, returns final assistant text
-    compact() -> bool
+ONE TURN AT A TIME. An agent has one active conversation, and two turns resuming the same session would part it in two.
+So a turn asked for while another runs waits for it, a schedule's and a person's alike: a message is taken up at the
+next turn's start.
 
-Turn semantics (unchanged): `send_keys` ACCUMULATES a pending prompt and `"Enter"` FLUSHES it as ONE
-turn. A flush with an empty buffer is a harmless no-op.
+A TURN THAT FAILS SAYS SO. `last_turn_ok` is False, the events end with a `result` that carries the reason, and the text
+given back is the reason, so whoever stores a reply can tell it from an answer.
 
-ISOLATION (the point of the SDK migration): every agent runs with
-    ClaudeAgentOptions(cwd=<dir>, setting_sources=["project"], permission_mode="bypassPermissions",
-                       system_prompt={"type":"preset","preset":"claude_code","append":<context>}, ...)
-`setting_sources=["project"]` makes Claude Code load ONLY the project layer at `<cwd>` (its
-`.claude/{skills,rules,agents}` + `CLAUDE.md`) and EXCLUDE the host user-level `~/.claude` (its
-global CLAUDE.md persona + ~150 skills/rules). [VERIFIED 2026-06-08 via the exact `claude
---setting-sources project` subprocess the SDK spawns: skill count 185 → 43, host skills like
-`catastrophe-engineering`/`dragonbones-*` ABSENT.] This REPLACES the old CLAUDE_CONFIG_DIR scoping,
-which is dropped entirely. (Auth is the MiniMax provider token, NOT a setting source, so it is
-unaffected by `setting_sources=["project"]`.)
-
-PROVIDER (IS): the agents run on **MiniMax-M3**, not Anthropic. Every turn's SDK options set
-`env={ANTHROPIC_BASE_URL: https://api.minimax.io/anthropic, ANTHROPIC_AUTH_TOKEN: <MiniMax key>}` and
-`model="Minimax-M3[1m]"` (the `[1m]` suffix enables 1M-context compaction). [VERIFIED 2026-06-08: a
-real turn returns is_error=False with modelUsage=={'Minimax-M3[1m]'} — it executed on MiniMax.] See
-the PROVIDER block + `_provider_env()`. ANTHROPIC_API_KEY (x-api-key) is scrubbed so only the Bearer
-token authenticates. If no MiniMax token is configured the turn falls back to os.environ (never breaks).
-
-STREAMING (IS): each SDK message (AssistantMessage/UserMessage/ResultMessage/SystemMessage) is mapped
-to the SAME `{type, message, ...}` event dict the old `claude -p --output-format stream-json` emitted,
-and handed to the live `on_event(ev: dict)` callback — so the server's `broadcast_event(alias, ev)` →
-`/ws` gallery streaming is UNCHANGED (the frontend `reduceEvent` consumes assistant/user/result
-verbatim). We do NOT enable `include_partial_messages`: the frontend reducer ACCUMULATES text, so
-emitting partial deltas AND the final message would double-count — message-granularity matches the
-old behavior exactly.
-
-ASYNC→SYNC bridge: the SDK is async (`async for msg in query(...)`); the surface is sync and is called
-from FastAPI worker threads (sync routes run in a threadpool, no running loop), so each turn runs via
-`asyncio.run` (a fresh loop per turn). The `on_event` callback is sync (it schedules a broadcast onto
-the server loop via run_coroutine_threadsafe), so firing it from inside the turn's loop is safe.
-
-Persistence: ConvoRegistry maps alias <-> the SDK-assigned session_id; a turn passes `resume=<id>` so a
-FRESH ClaudePMainAgent(alias=...) continues the same conversation. The first turn for an alias runs with
-no resume (the SDK mints the id, which we store); a stale/foreign resume id (e.g. a pre-migration `claude
--p` UUID) is handled by a one-shot fresh retry.
-
-HARD CONSTRAINTS honored: runs on the MiniMax provider (ANTHROPIC_API_KEY/x-api-key scrubbed; Bearer
-token only); NO tmux; a lean, ISOLATED context (no host `~/.claude`).
+A conversation is the registry's: its active session id is resumed, and the id Claude Code gives the first turn is kept.
+The model, the provider and the plugins are `settings`'.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
+import shutil
+import tempfile
+import threading
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, NamedTuple, Optional
 
 from claude_agent_sdk import (
     query,
@@ -79,49 +43,12 @@ from claude_agent_sdk import (
     ToolResultBlock,
 )
 
-try:  # package-relative import (when used as application.promptworld.p_main_agent)
-    from .convo_registry import ConvoRegistry
-except ImportError:  # script / standalone import
-    from convo_registry import ConvoRegistry
+import settings
+from convo_registry import ConvoRegistry
 
-
-# Scrub ANTHROPIC_API_KEY (the x-api-key path) once, process-wide: the agent authenticates to the
-# MiniMax provider via ANTHROPIC_AUTH_TOKEN (Bearer) — having BOTH a custom base URL and an x-api-key
-# set is ambiguous, so we remove x-api-key and use only the Bearer token. (The SDK builds its
-# subprocess env as {**os.environ, **options.env}, so an env var can only be REMOVED by popping.)
+# A turn is billed to the provider's token or to the login Claude Code has. An `ANTHROPIC_API_KEY` in the environment
+# would take the place of both, and the SDK gives its process this whole environment, so it is taken out here.
 os.environ.pop("ANTHROPIC_API_KEY", None)
-
-# === PROVIDER: MiniMax-M3 (Anthropic-compatible endpoint) =====================================
-# PromptWorld's Claude Code agents run on **MiniMax-M3**, not Anthropic. Claude Code reaches it via
-# the standard custom-provider env (the same endpoint heaven/cave-teams use, api.minimax.io):
-#   ANTHROPIC_BASE_URL   = https://api.minimax.io/anthropic   (Anthropic-compatible gateway)
-#   ANTHROPIC_AUTH_TOKEN = <the MiniMax key>                  (Bearer; = MINIMAX_API_KEY)
-#   model = "Minimax-M3[1m]"   (the [1m] suffix turns on 1M-context compaction automatically)
-# [VERIFIED 2026-06-08 via the exact `claude --model Minimax-M3[1m]` subprocess the SDK spawns with
-# these env vars: the result event reports is_error=False and modelUsage=={'Minimax-M3[1m]'} — i.e.
-# the turn actually executed on MiniMax-M3, not Anthropic.]
-MINIMAX_ANTHROPIC_BASE_URL = "https://api.minimax.io/anthropic"
-
-# Default model: Isaac's env name is DEFAULT_CLAUDE_CODE_MODEL; fall back to PROMPTWORLD_MODEL, then
-# the MiniMax 1M-context model. (Passed as ClaudeAgentOptions.model → `--model` on every turn.)
-DEFAULT_MODEL = (
-    os.environ.get("DEFAULT_CLAUDE_CODE_MODEL")
-    or os.environ.get("PROMPTWORLD_MODEL")
-    or "Minimax-M3[1m]"
-)
-
-
-def _provider_env() -> dict:
-    """The env that points a claude turn at the MiniMax provider (merged into the SDK subprocess
-    env). Token = ANTHROPIC_AUTH_TOKEN (explicit) or MINIMAX_API_KEY; base URL = ANTHROPIC_BASE_URL
-    (explicit) or the MiniMax default. Returns {} if NO token is configured — then the turn uses
-    whatever os.environ already provides (e.g. an OAuth subscription), so the agent never hard-breaks
-    when MiniMax creds are absent."""
-    token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("MINIMAX_API_KEY")
-    if not token:
-        return {}
-    base = os.environ.get("ANTHROPIC_BASE_URL") or MINIMAX_ANTHROPIC_BASE_URL
-    return {"ANTHROPIC_BASE_URL": base, "ANTHROPIC_AUTH_TOKEN": token}
 
 
 def transcript_from_jsonl(path: Path) -> List[dict]:
@@ -208,30 +135,7 @@ def transcript_from_jsonl(path: Path) -> List[dict]:
     return messages
 
 
-def _doc_mirror_plugin_root() -> Optional[Path]:
-    """Locate the doc-mirror plugin root (env-correct).
-
-    Primary: ~/.docmirror_plugin_root, the file install.sh writes with the plugin's path on THIS
-    host/container. Fallback: the monorepo source, derived RELATIVE to this file (portable across
-    environments — no hard-coded absolute path). Returns None if neither has a skills/ dir. This is
-    the canonical discovery; promptgym.py delegates to it (DRY)."""
-    marker = Path.home() / ".docmirror_plugin_root"
-    try:
-        if marker.exists():
-            p = Path(marker.read_text().strip())
-            if (p / "skills").is_dir():
-                return p
-    except Exception:
-        pass
-    # THIS file = <monorepo>/application/promptworld/p_main_agent.py → parents[2] = <monorepo>.
-    fallback = Path(__file__).resolve().parents[2] / "doc-mirror-system" / "plugin"
-    return fallback if (fallback / "skills").is_dir() else None
-
-
-# The ONE shared context EVERY PromptWorld agent gets, appended to the claude_code system-prompt
-# preset (system_prompt={"type":"preset","preset":"claude_code","append":...}). Per-agent IDENTITY
-# (the dir's CLAUDE.md) + CAPABILITIES (the dir's .claude/) load from the project setting source;
-# THIS block is the single thing that is universal across the CEO + every specialist.
+# What every agent of the instance is told, after Claude Code's own system prompt. Who an agent is stands in its folder.
 PROMPTWORLD_CONTEXT_BLOCK = """\
 # PromptWorld — shared agent context
 
@@ -245,18 +149,61 @@ and you keep your OWN per-directory doc-mirror (`docs/`, `context/`) as you work
 produce the actual artifact, not chatter.
 """
 
+_IMPORT = re.compile(r"^@(\S+)\s*$", re.M)
 
-def _run_coro(coro):
-    """Run an async coroutine to completion from a SYNC context.
 
-    Called from FastAPI worker threads (sync routes run in a threadpool with NO running loop), so a
-    fresh `asyncio.run` loop per turn is correct and safe.
-    """
-    return asyncio.run(coro)
+def with_imports(path: Path, seen: tuple = ()) -> str:
+    """A prompt file's text with each `@<path>` line replaced by the file it names, read from that file's own folder.
+
+    Claude Code follows such a line in a `CLAUDE.md` only, and there only to a file within the folder. A system prompt
+    handed to the SDK and a subagent's definition are taken as they stand, so a prompt that goes there is written out
+    whole first. A file that names itself again, or
+    one that is not there, leaves its line as it is."""
+    path = path.resolve()
+
+    def named(match: re.Match) -> str:
+        file = (path.parent / match.group(1)).resolve()
+        if file in (*seen, path) or not file.is_file():
+            return match.group(0)
+        return with_imports(file, (*seen, path)).rstrip()
+
+    return _IMPORT.sub(named, path.read_text(encoding="utf-8"))
+
+
+SERVERS = "tool-servers"   # the folder among the records where a turn's servers are named while it is had
+SERVERS_FILE = "a-turn-s-"   # how each file there begins, so that a start clears these and no other
+SERVERS_OF_2_0_0 = re.compile(r"tmp[a-z0-9_]{8}\.json")   # and how 2.0.0 named them, whose start took the whole folder away
+LEAVES_OUT = (2, 1, 78)   # the oldest Claude Code seen to do as `_not_above` asks; 2.1.69 takes the settings and does not
+REACHES_DOWN = ("skills", "agents", "commands", "workflows")   # what it takes of the `.claude/` of every folder on the way up
+
+
+def clear_servers(folder: Path) -> None:
+    """Takes away what a server ended in the middle of a turn left in the folder, since a key may stand in it, and
+    nothing else: a link and a person's own file stay. 2.0.0 gave its files no name of their own, so one of those is known
+    by its form and by how it begins."""
+    for file in folder.glob("*.json"):
+        if file.is_symlink() or not file.is_file():
+            continue
+        if file.name.startswith(SERVERS_FILE) or (
+                SERVERS_OF_2_0_0.fullmatch(file.name) and file.read_bytes().startswith(b'{"mcpServers": ')):
+            file.unlink()
+
+
+def from_above(folder: Path) -> str:
+    """What a folder's `CLAUDE.md` imports from outside the folder, written out: the shared texts of the wizards. Claude
+    Code leaves such a line as it is until a person allows it, and nobody sits at a headless turn, so the texts are
+    given beside the folder's own."""
+    folder = Path(folder).resolve()
+    prompt = folder / "CLAUDE.md"
+    if not prompt.is_file():
+        return ""
+    files = [(folder / named).resolve() for named in _IMPORT.findall(prompt.read_text(encoding="utf-8"))]
+    return "\n\n".join(f"<{f.name}>\n{with_imports(f).strip()}\n</{f.name}>" for f in dict.fromkeys(files)
+                       if f.is_file() and not f.is_relative_to(folder))
 
 
 class ClaudePMainAgent:
-    """A claude_agent_sdk-backed main_agent (drop-in for CAVE's tmux CodeAgent surface)."""
+    """One agent: a name, a folder and its conversations; each turn a Claude Code run in that folder."""
 
     def __init__(
         self,
@@ -265,145 +212,153 @@ class ClaudePMainAgent:
         registry: Optional[ConvoRegistry] = None,
         registry_path: Optional[str] = None,
         cwd: Optional[str] = None,
-        model: str = DEFAULT_MODEL,
-        settings_dir: Optional[str] = None,
-        max_wait_seconds: float = 300.0,
+        model: Optional[str] = None,
+        max_wait_seconds: Optional[float] = None,
         on_event: Optional[Callable[[dict], None]] = None,
         append_system_prompt: Optional[str] = None,
         setting_sources: Optional[List[str]] = ("project",),
         plugins: Optional[List[str]] = None,
+        also: Optional[List[str]] = None,
     ):
+        """`model`, `max_wait_seconds` and `plugins` are the instance's settings when not given; `also` are plugins of this
+        agent alone, beside those. `setting_sources=None`
+        is the SDK's default, which reads the user's own configuration too."""
         self.alias = alias
         self.registry = registry or ConvoRegistry(registry_path)
         self.cwd = cwd or os.getcwd()
         self.model = model
-        # An explicit settings.json file to also load (rarely used). None => none.
-        self.settings_dir = settings_dir
-        self.max_wait_seconds = max_wait_seconds
-        # ISOLATION: which Claude-Code setting layers load. ["project"] = ONLY <cwd>/.claude +
-        # <cwd>/CLAUDE.md; the host user-level ~/.claude (its persona + skills/rules) is EXCLUDED.
-        # This is the SDK's isolation mechanism and REPLACES the old CLAUDE_CONFIG_DIR scoping.
-        # None => SDK default (loads user+project+local = NOT isolated; only for explicit opt-out).
+        self.max_wait_seconds = max_wait_seconds or settings.get("turn_seconds")
         self.setting_sources = list(setting_sources) if setting_sources else None
-        # Optional PERSONA: text appended to the claude_code system-prompt preset on EVERY turn
-        # (rides the system prompt, not the message history). The CEO passes its engineer-ceo
-        # persona here; specialists pass None (identity comes from their dir's CLAUDE.md). It is
-        # always appended AFTER PROMPTWORLD_CONTEXT_BLOCK.
         self.append_system_prompt = append_system_prompt
-        # Local plugin DIR paths to load as real Claude Code plugins (SDK --plugin-dir). None =>
-        # auto-load the doc-mirror plugin (the base) so its skills/hooks/rules auto-inject; pass an
-        # explicit list to override/extend.
         self.plugins = plugins
-        # default per-instance live-event callback (a per-call override can be passed to
-        # send_and_wait). Invoked once per converted SDK message, in real time.
+        self.also = list(also or [])
         self.on_event = on_event
+        self._session: Optional[str] = None       # the session of the turn at work, once Claude Code has said it
+        self.answered_by: Optional[str] = None    # the model that answered last, as Claude Code says it
+        self.last_turn_ok: Optional[bool] = None   # how the last turn ended; None before the first
 
-        # pending prompt buffer (accumulated by send_keys, flushed by "Enter")
-        self._pending: List[str] = []
-        # the rendered transcript of this convo (what capture_pane returns)
-        self._transcript: List[str] = []
-        # an alias is "created" once create_session() ran OR a session_id exists in the registry —
-        # this is what session_exists() reports (so CAVEAgent._ensure_attached passes).
-        self._created: bool = False
-        # set True by the turn loop whenever a system/compact_boundary event streams by.
-        self._compacted_in_last_turn: bool = False
+        self._servers: Optional[str] = None       # the file of the turn at work that names its tool servers
+        self._turn = threading.RLock()       # held through a turn, so the next one waits
+        self._pending: List[str] = []        # what `send_keys` was given since the last "Enter"
+        self._transcript: List[str] = []     # what `capture_pane` shows
+        self._created = False
+        self._compacted = False              # whether the turn at work passed a compaction
 
     # ------------------------------------------------------------------ session
     @property
     def session_id(self) -> Optional[str]:
-        """The current SDK session_id for this alias (None until the first turn assigns one)."""
+        """The active conversation's Claude Code session; None until its first turn."""
         return self.registry.resume(self.alias)
 
     def session_exists(self) -> bool:
-        """True once this alias is created OR already has a session_id in the registry."""
-        return self._created or (self.registry.resume(self.alias) is not None)
+        """Whether the agent may be talked to: CAVE asks it before it hands a message over."""
+        return self._created or self.session_id is not None
 
     def create_session(self) -> bool:
-        """Mark this alias active. The SDK assigns the real session_id on the first turn (which we
-        store in the registry); create_session does not mint one (no preset-id under the SDK)."""
+        """Makes the agent one that may be talked to; Claude Code gives the session itself at the first turn."""
         self._created = True
         return True
 
-    # alias for CAVE's CodeAgent.spawn_agent()
-    def spawn_agent(self) -> bool:
-        return self.create_session()
+    spawn_agent = create_session   # the name CAVE's own agents have for it
+
+    @property
+    def busy(self) -> bool:
+        """Whether a turn is at work now."""
+        if self._turn.acquire(blocking=False):
+            self._turn.release()
+            return False
+        return True
 
     # --------------------------------------------------------------- key-driving
     def send_keys(self, *sequence) -> bool:
-        """Mirror CodeAgent.send_keys.
-
-        - a str that is NOT "Enter": a prompt chunk, appended to the pending buffer.
-        - "Enter": flush the pending buffer as ONE turn (empty => no-op).
-        - an int/float: a tmux sleep; meaningless headless => ignored.
-        """
+        """What CAVE does to a terminal, for an agent that has none: text is gathered, `"Enter"` runs what was gathered
+        as one turn, and a number, a terminal's pause, is passed over."""
         for item in sequence:
-            if isinstance(item, (int, float)):
-                continue  # tmux sleep — no-op headless
-            if not isinstance(item, str):
-                continue
             if item == "Enter":
-                self._flush()
-            else:
+                prompt, self._pending = "\n".join(self._pending).strip(), []
+                if prompt:
+                    self._run_turn(prompt)
+            elif isinstance(item, str):
                 self._pending.append(item)
         return True
 
-    def _flush(self, on_event: Optional[Callable[[dict], None]] = None) -> Optional[str]:
-        """Run one turn from the accumulated pending buffer (no-op if empty)."""
-        prompt = "\n".join(self._pending).strip()
-        self._pending.clear()
-        if not prompt:
-            return None
-        return self._run_turn(prompt, on_event=on_event)
-
     # --------------------------------------------------------------- options
+    def _not_above(self) -> str:
+        """Settings that leave out what Claude Code tells an agent of the folders above its own: their instruction files, which
+        it reads on the way up, and the state of the repository they are in, its branch, last commits, changed files and
+        its user's name. A Claude Code older than `LEAVES_OUT` does not know them: where there is something to leave out it
+        is not run at all, since that would go to the provider with every turn."""
+        above = Path(self.cwd).resolve().parents
+        names = ("CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/rules/**")
+        there = next((folder / name for folder in above for name in (*names[:3], ".claude/rules", ".git") if (folder / name).exists()), None)
+        if there and settings.claude_version() < LEAVES_OUT:
+            raise RuntimeError(f"the Claude Code at hand would send what {there} holds along, which is not this agent's: install one "
+                               f"of {'.'.join(map(str, LEAVES_OUT))} or newer, or serve the instance from a folder with none above it")
+        self._none_reaches_down()
+        return json.dumps({"claudeMdExcludes": [str(folder / name) for folder in above for name in names],
+                           "includeGitInstructions": False})
+
+    def _none_reaches_down(self) -> None:
+        """Refuses the turn where a folder above the instance would give this agent its skills, subagents, commands or workflows. Claude
+        Code takes those of every folder on the way up, to the home folder or to the repository the agent stands in, and has
+        nothing that leaves them out."""
+        at, home, inst = Path(self.cwd).resolve(), Path.home().resolve(), settings.instance()
+        while not (at / ".git").exists() and at.parent not in (at, home):
+            at = at.parent
+            if at == inst or at.is_relative_to(inst):   # the instance's own is for all its agents
+                continue
+            there = next((at / ".claude" / kind for kind in REACHES_DOWN
+                          if (at / ".claude" / kind).is_dir() and any(not f.name.startswith(".") for f in (at / ".claude" / kind).iterdir())), None)
+            if there:
+                raise RuntimeError(f"Claude Code would give this agent what stands in {there}, which is not the instance's: serve an "
+                                   f"instance that stands elsewhere (`python3 -m server --new --dir <a new folder>` lays one out)")
+
+    def _servers_file(self, servers: dict):
+        """The tool servers as Claude Code is handed them: in a file only this user can read, taken away when the turn ends. On
+        its command line, where the SDK would put them, a key among them stands in the machine's list of processes."""
+        if not servers:
+            return {}
+        home = settings.data_root() / SERVERS
+        home.mkdir(mode=0o700, exist_ok=True)
+        handle, self._servers = tempfile.mkstemp(dir=home, prefix=SERVERS_FILE, suffix=".json")   # made for this user alone
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump({"mcpServers": servers}, file)
+        return self._servers
+
     def _system_append(self) -> str:
-        """The text appended to the claude_code system-prompt preset: the shared PromptWorld block,
-        then (for the CEO) its persona. Specialists get the block only — their identity is their
-        dir's CLAUDE.md loaded via the project setting source."""
-        block = PROMPTWORLD_CONTEXT_BLOCK
-        if self.append_system_prompt:
-            return block + "\n\n---\n\n" + self.append_system_prompt
-        return block
+        parts = [PROMPTWORLD_CONTEXT_BLOCK, from_above(self.cwd), self.append_system_prompt]
+        return "\n\n---\n\n".join(p for p in parts if p)
 
     def _build_options(self, resume_id: Optional[str]) -> ClaudeAgentOptions:
+        provider = settings.provider()
+        folders = settings.plugins(self.alias) if self.plugins is None else [Path(p) for p in self.plugins]
+        folders = [p for p in (*map(Path, self.also), *folders) if p.is_dir()]
         kwargs = dict(
             cwd=self.cwd,
             system_prompt={"type": "preset", "preset": "claude_code", "append": self._system_append()},
             permission_mode="bypassPermissions",
-            model=self.model,
-            include_partial_messages=False,  # message-granularity (see module docstring)
-            # PROVIDER: point the turn at MiniMax-M3 (ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN).
-            # The SDK merges this over os.environ for the subprocess; {} if no MiniMax token => the
-            # turn falls back to whatever os.environ provides (never hard-breaks). See _provider_env.
-            env=_provider_env(),
+            model=self.model or provider["model"],
+            # whole messages only: the page adds texts up, so parts of one and then the whole would be shown twice
+            include_partial_messages=False,
+            env=provider["env"],
+            settings=self._not_above(),
+            cli_path=settings.claude(),
+            plugins=[{"type": "local", "path": str(p)} for p in folders],
+            # only the servers given here: left to itself Claude Code starts those of every folder above, asking nobody
+            mcp_servers=self._servers_file({**settings.tool_servers([Path(self.cwd), *folders]), **settings.tools(self.alias)}),
+            extra_args={"strict-mcp-config": None},
         )
         if self.setting_sources is not None:
             kwargs["setting_sources"] = self.setting_sources
         if resume_id:
             kwargs["resume"] = resume_id
-        if self.settings_dir:
-            kwargs["settings"] = self.settings_dir
-        # PLUGINS: explicit list if given, else auto-discover the doc-mirror plugin (the base). Each
-        # existing dir becomes {"type":"local","path":<dir>} → the SDK launches claude with
-        # --plugin-dir <dir>, auto-loading its skills/hooks/rules. Skip non-existent dirs so it never
-        # hard-breaks (e.g. the doc-mirror root not found => empty => no plugins key set).
-        plugin_dirs = self.plugins if self.plugins is not None else [
-            d for d in (_doc_mirror_plugin_root(),) if d
-        ]
-        plugin_cfgs = [
-            {"type": "local", "path": str(p)} for p in plugin_dirs if Path(p).is_dir()
-        ]
-        if plugin_cfgs:
-            kwargs["plugins"] = plugin_cfgs
         return ClaudeAgentOptions(**kwargs)
 
     # --------------------------------------------- SDK message -> /ws event dict
     @staticmethod
     def _event_from_message(msg) -> tuple[Optional[dict], str]:
-        """Map ONE SDK message to the {type, message, ...} dict shape the FRONTEND consumes
-        (eventMapping.ts reduceEvent: assistant/user/result), identical to the old `claude -p
-        --output-format stream-json` events — so /ws streaming is unchanged. Returns (ev|None, kind).
-        """
+        """One SDK message as the `{type, message, ...}` event the page folds (`eventMapping.ts`), with its kind;
+        no event for a kind the page does not show."""
         if isinstance(msg, AssistantMessage):
             content = []
             for b in (msg.content or []):
@@ -437,118 +392,94 @@ class ClaudePMainAgent:
         if isinstance(msg, SystemMessage):
             data = msg.data if isinstance(msg.data, dict) else {}
             return {"type": "system", "subtype": msg.subtype, **data}, "system"
-        # StreamEvent (only if include_partial_messages, which we keep off) — not forwarded.
         return None, "other"
 
-    async def _aturn(
-        self, prompt: str, resume_id: Optional[str], cb: Optional[Callable[[dict], None]]
-    ) -> tuple[str, Optional[str]]:
-        """Run ONE SDK turn: stream messages, convert+fire on_event live, return (final_text, sid)."""
-        final_text: Optional[str] = None
-        last_assistant: Optional[str] = None
-        live_sid: Optional[str] = resume_id
-        async for msg in query(prompt=prompt, options=self._build_options(resume_id)):
+    async def _aturn(self, prompt: str, resume_id: Optional[str], cb: Optional[Callable[[dict], None]]):
+        """One turn: each message handed on as it comes; gives back the last words, the session id and whether it was
+        an answer."""
+        return await self._words(query(prompt=prompt, options=self._build_options(resume_id)), resume_id, cb)
+
+    async def _words(self, messages, resume_id: Optional[str], cb: Optional[Callable[[dict], None]]):
+        """What the messages of one turn come to."""
+        final: Optional[str] = None
+        said: Optional[str] = None
+        ok = True
+        session = resume_id
+        async for msg in messages:
+            if isinstance(msg, AssistantMessage):
+                self.answered_by = msg.model or self.answered_by
             ev, kind = self._event_from_message(msg)
             if ev is None:
                 continue
-            if ev.get("session_id"):
-                live_sid = ev["session_id"]
-            # fire the live callback — guarded so it can never kill the turn
-            if cb is not None:
-                try:
-                    cb(ev)
-                except Exception:
-                    pass
+            session = self._session = ev.get("session_id") or session   # kept for a turn that is ended before its end
+            self._tell(cb, ev)
             if kind == "result":
-                final_text = ev.get("result")
+                final, ok = ev.get("result"), not ev.get("is_error")
             elif kind == "assistant":
-                parts = [b.get("text", "") for b in ev["message"]["content"] if b.get("type") == "text"]
-                joined = "".join(parts).strip()
-                if joined:
-                    last_assistant = joined
+                text = "".join(b.get("text", "") for b in ev["message"]["content"] if b.get("type") == "text").strip()
+                said = text or said
             elif kind == "system" and ev.get("subtype") == "compact_boundary":
-                self._compacted_in_last_turn = True
-        text = final_text if final_text is not None else (last_assistant or "")
-        if not text:
-            text = "[ClaudePMainAgent(SDK): empty output]"
-        return text, live_sid
+                self._compacted = True
+        text = final or said or ""
+        return text or "[the turn ended with no words]", session, ok and bool(text or self._compacted)
 
-    def _run_turn(self, prompt: str, on_event: Optional[Callable[[dict], None]] = None) -> str:
-        """Run ONE SDK turn synchronously (bridges the async SDK), streaming events live via on_event.
+    @staticmethod
+    def _tell(cb: Optional[Callable[[dict], None]], ev: dict) -> None:
+        """Hands an event on; a listener that fails never ends the turn."""
+        if cb is not None:
+            try:
+                cb(ev)
+            except Exception:  # noqa: BLE001
+                pass
 
-        Resume continuity: pass the registry's session_id for this alias (None on the first turn → the
-        SDK mints one, which we then store). A stale/foreign resume id (e.g. a pre-migration `claude
-        -p` UUID) is recovered by a one-shot fresh retry. The transcript + registry update mirror the
-        old contract; the return value is the final assistant text.
-        """
-        cb = on_event if on_event is not None else self.on_event
-        self._compacted_in_last_turn = False
-        resume_id = self.registry.resume(self.alias)
-
-        async def _guarded(rid: Optional[str]):
-            return await asyncio.wait_for(self._aturn(prompt, rid, cb), self.max_wait_seconds)
-
-        try:
-            text, live_sid = _run_coro(_guarded(resume_id))
-        except asyncio.TimeoutError:
-            text, live_sid = (
-                f"[ClaudePMainAgent(SDK): turn exceeded max_wait_seconds={self.max_wait_seconds}, killed]",
-                None,
-            )
-        except Exception as e:  # noqa: BLE001 — surface a diagnostic instead of crashing the route
-            if resume_id:
-                # the resume id may be stale/foreign (pre-migration) → retry ONCE as a fresh session
-                try:
-                    text, live_sid = _run_coro(_guarded(None))
-                except asyncio.TimeoutError:
-                    text, live_sid = (
-                        f"[ClaudePMainAgent(SDK): turn exceeded max_wait_seconds={self.max_wait_seconds}, killed]",
-                        None,
-                    )
-                except Exception as e2:  # noqa: BLE001
-                    text, live_sid = f"[ClaudePMainAgent(SDK): turn failed: {e2}]", None
-            else:
-                text, live_sid = f"[ClaudePMainAgent(SDK): turn failed: {e}]", None
-
-        # Update the ACTIVE conversation: store the (possibly new) SDK session id so a fresh
-        # instance resumes by alias, bump last_active, and set its title from the first user
-        # message. touch_active also auto-opens conversation #1 if the alias is brand new (the
-        # rolling default). We touch on every turn so last_active/title stay current.
-        self.registry.touch_active(self.alias, session_id=live_sid, title_hint=prompt)
-        self._created = True
-        # render into the transcript (what capture_pane returns)
-        self._transcript.append(f"> {prompt}")
-        self._transcript.append(text)
-        return text
+    def _run_turn(self, prompt: str, on_event: Optional[Callable[[dict], None]] = None,
+                  timeout: Optional[float] = None) -> tuple[str, bool]:
+        """One turn, from any thread, after whatever turn is at work. Gives back what the agent said and True, or why it
+        said nothing and False."""
+        cb = on_event or self.on_event
+        conversation = self.registry.begin_turn(self.alias)["id"]   # the one it was asked in, whichever is active when its turn comes
+        with self._turn:
+            self._compacted = False
+            seconds = timeout or self.max_wait_seconds
+            resume_id = self.registry.session_of(self.alias, conversation)
+            if resume_id and not self._session_file(resume_id).exists():
+                resume_id = None   # Claude Code no longer has that session, so the conversation begins one anew
+            self._session = None
+            try:
+                text, _, ok = asyncio.run(asyncio.wait_for(self._aturn(prompt, resume_id, cb), seconds))
+            except asyncio.TimeoutError:
+                text, ok = f"[the turn was ended: it took longer than {seconds} seconds]", False
+                self._tell(cb, {"type": "result", "subtype": "error", "result": text, "is_error": True})
+            except Exception as err:  # noqa: BLE001 — whoever asked is told, whatever it was
+                text, ok = f"[the turn failed: {err}]", False
+                self._tell(cb, {"type": "result", "subtype": "error", "result": text, "is_error": True})
+            finally:
+                if self._servers:
+                    Path(self._servers).unlink(missing_ok=True)
+                    self._servers = None
+            self.last_turn_ok = ok
+            self.registry.end_turn(self.alias, conversation, session_id=self._session, title_hint=prompt)
+            self._created = True
+            self._transcript += [f"> {prompt}", text]
+            return text, ok
 
     # ---------------------------------------------------------------- read pane
     def capture_pane(self, history_limit: int = 5000) -> str:
-        """Return the rendered conversation transcript as text (tmux capture-pane parity)."""
-        lines = self._transcript[-history_limit:] if history_limit else self._transcript
-        return "\n".join(lines)
+        """What was said since this program started, as a terminal would show it."""
+        return "\n".join(self._transcript[-history_limit:] if history_limit else self._transcript)
 
     # ---------------------------------------------------- session store / transcript
-    def _session_store_dir(self) -> Path:
-        """Where claude/the SDK keep this cwd's session transcripts.
-
-        Layout: <config_dir>/projects/<cwd-slug>/<session_id>.jsonl, where cwd-slug is the absolute
-        cwd with every non-alphanumeric char replaced by '-'. config_dir = CLAUDE_CONFIG_DIR or
-        ~/.claude (we do NOT relocate it — isolation is via setting_sources, not config_dir)."""
-        config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
-        abs_cwd = str(Path(self.cwd).resolve())
-        slug = "".join(c if c.isalnum() else "-" for c in abs_cwd)
-        return Path(config_dir) / "projects" / slug
+    def _session_file(self, session_id: str) -> Path:
+        """Where Claude Code keeps a session of this folder: `<its configuration>/projects/<the folder's path, each
+        character that is no letter or digit a dash>/<session>.jsonl`."""
+        home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        slug = "".join(c if c.isalnum() else "-" for c in str(Path(self.cwd).resolve()))
+        return home / "projects" / slug / f"{Path(session_id).name}.jsonl"
 
     def get_transcript(self, session_id: str) -> List[dict]:
-        """Load a past conversation's transcript as assistant-ui ThreadMessageLike messages
-        (role + content parts) by parsing the claude/SDK session .jsonl. Empty list if the session
-        has no on-disk transcript yet (e.g. a fresh New conversation before its first turn)."""
-        if not session_id:
-            return []
-        path = self._session_store_dir() / f"{session_id}.jsonl"
-        if not path.exists():
-            return []
-        return transcript_from_jsonl(path)
+        """A past conversation as the page's messages; empty when it has had no turn."""
+        path = self._session_file(session_id) if session_id else None
+        return transcript_from_jsonl(path) if path and path.exists() else []
 
     # -------------------------------------------------------------- convenience
     def send_and_wait(
@@ -557,30 +488,53 @@ class ClaudePMainAgent:
         timeout: Optional[float] = None,
         on_event: Optional[Callable[[dict], None]] = None,
     ) -> str:
-        """Send a prompt, run the turn, return the final assistant text (synchronous).
+        """Runs one turn on a prompt and gives back what the agent said. `on_event` and `timeout` hold for this turn."""
+        return self.turn(prompt, timeout, on_event)[0]
 
-        `on_event` (optional) overrides `self.on_event` for THIS turn only; events still stream live
-        during the turn. The return contract (final assistant text) + timeout-override are unchanged.
-        """
-        if timeout is not None:
-            old = self.max_wait_seconds
-            self.max_wait_seconds = timeout
-            try:
-                self.send_keys(prompt)
-                return self._flush(on_event=on_event) or ""
-            finally:
-                self.max_wait_seconds = old
-        self.send_keys(prompt)
-        return self._flush(on_event=on_event) or ""
+    def turn(self, prompt: str, timeout: Optional[float] = None,
+             on_event: Optional[Callable[[dict], None]] = None) -> tuple[str, bool]:
+        """The same, with whether it was an answer: said with the reply, since another turn may begin the moment this ends."""
+        return self._run_turn(prompt.strip(), on_event=on_event, timeout=timeout) if prompt.strip() else ("", False)
 
-    # ------------------------------------------------------------------- compact
     def compact(self) -> bool:
-        """Send the literal turn `/compact` through the normal turn path.
-
-        Returns True iff a system/compact_boundary event was observed streaming by during that turn.
-        """
+        """Has Claude Code compact the conversation, which a turn that says `/compact` does; whether it did."""
         self._run_turn("/compact")
-        return self._compacted_in_last_turn
+        return self._compacted
 
 
-__all__ = ["ClaudePMainAgent", "ConvoRegistry", "PROMPTWORLD_CONTEXT_BLOCK"]
+
+class Answer(NamedTuple):
+    """What was said and True, or why nothing was and False; and the model that said it, as Claude Code names it."""
+    text: str
+    ok: bool
+    model: str = ""
+
+
+def one_answer(system: str, prompt: str) -> Answer:
+    """One question to the model and its answer, by nobody of the instance: no tool, no plugin, no tool server, no text of the
+    instance's or the user's, and no conversation. It runs in an empty folder of its own, and neither the folder nor what Claude
+    Code writes down of it is left."""
+    with tempfile.TemporaryDirectory(prefix="promptworld-one-answer-") as folder:
+        nobody = ClaudePMainAgent("one-answer", cwd=folder, registry_path=str(Path(folder) / "none.json"))
+        provider = settings.provider()
+
+        async def asked() -> Answer:
+            text, _, ok = await nobody._words(query(prompt=prompt, options=ClaudeAgentOptions(
+                cwd=folder, system_prompt=system, tools=[], setting_sources=[], plugins=[], mcp_servers={}, max_turns=1,
+                model=provider["model"], env=provider["env"], settings=nobody._not_above(), cli_path=settings.claude(),
+                extra_args={"strict-mcp-config": None})), None, None)
+            return Answer(text, ok, nobody.answered_by or "")
+        try:
+            return asyncio.run(asyncio.wait_for(asked(), nobody.max_wait_seconds))
+        except asyncio.TimeoutError:
+            return Answer(f"[the turn was ended: it took longer than {nobody.max_wait_seconds} seconds]", False)
+        except Exception as err:  # noqa: BLE001 — whoever asked is told, whatever it was
+            return Answer(f"[the turn failed: {err}]", False)
+        finally:
+            # Claude Code keeps a folder of sessions for each folder it runs in; that of this one is nobody else's
+            written = nobody._session_file("any").parent
+            if "promptworld-one-answer-" in written.name:
+                shutil.rmtree(written, ignore_errors=True)
+
+
+__all__ = ["ClaudePMainAgent", "Answer", "one_answer", "ConvoRegistry", "PROMPTWORLD_CONTEXT_BLOCK", "with_imports", "from_above", "transcript_from_jsonl"]

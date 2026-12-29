@@ -6,6 +6,8 @@
    dark palette is what renders. We intentionally do NOT add a global `body { @apply bg-background }`
    — the app's own dark body lives in styles.css; these vars only feed the shadcn editor components. */
 @layer base {
+  /* a border with no colour of its own has the palette's, never the text's */
+  * { border-color: hsl(var(--border)); }
   :root {
     --background: 0 0% 97%;
     --foreground: 240 37% 8%;

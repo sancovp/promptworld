@@ -1,15 +1,4 @@
 {
-  "extraKnownMarketplaces": {
-    "doc-mirror-marketplace": {
-      "source": {
-        "source": "directory",
-        "path": "/opt/doc-mirror-plugin"
-      }
-    }
-  },
-  "enabledPlugins": {
-    "doc-mirror@doc-mirror-marketplace": true
-  },
   "env": {
     "SLASH_COMMAND_TOOL_CHAR_BUDGET": "5000000"
   },

@@ -1,153 +1,97 @@
 #!/usr/bin/env python3
-"""PromptGym — the gym OF AGENTS: one AIOS-directory-coded agent per component type.
+"""PromptGym — the wizards of an instance: one agent for each craft, each of them a folder.
 
-THE DIRECTORY CODES THE AGENT. Each PromptGym agent is a directory under promptgym/<type>/
-holding its OWN CLAUDE.md (memory) + .claude/{skills,rules,agents} + its own doc-mirror
-(docs/mirror, docs/vision, context/journal). It runs as a claude_agent_sdk agent (the SDK-backed
-ClaudePMainAgent) scoped to that dir and ISOLATED from the host, EXACTLY how the CEO is scoped
-(server/promptworld_agent.py):
-  - `cwd=<dir>`  → the project IS that directory.
-  - `setting_sources=["project"]`  → Claude Code loads ONLY the project layer at <dir>
-    (`<dir>/CLAUDE.md` as memory + `<dir>/.claude/{skills,rules,agents}`) and EXCLUDES the host
-    user-level ~/.claude (its global CLAUDE.md persona + ~150 skills/rules). This is the SDK
-    default for every ClaudePMainAgent, so PromptGym does not pass it explicitly.
-So the agent IS that AIOS — its character comes from the directory's CLAUDE.md + .claude/, NOT from
-any Python persona string and NOT from the host machine's config. [Isolation VERIFIED 2026-06-08:
-the same `claude --setting-sources project` subprocess the SDK spawns reports 43 skills (the dir's
-doc-mirror set + claude built-ins) vs 185 with the host loaded, and host skills like
-`catastrophe-engineering`/`dragonbones-*` are ABSENT.]
+THE DIRECTORY CODES THE AGENT. A wizard is `promptgym/<craft>/`: its `CLAUDE.md` says who it is, its `.claude/` holds its
+skills, rules and subagents. This module finds the folders, sets the shared worker into each and runs the agent in it;
+it says nothing of what a wizard does.
 
-OAuth subscription creds (~/.claude/.credentials.json) are AUTH, not a setting source, so they keep
-working under setting_sources=["project"] — the same creds the CEO uses.
-
-(WHY NOT CLAUDE_CONFIG_DIR: that env var merely relocates the USER-level ~/.claude wholesale; it is
-NOT per-directory isolation and is dropped entirely. The SDK's setting_sources is the real isolator.)
-
-This module is the registry + runner only: it maps a component type to its AIOS dir and runs a
-ClaudePMainAgent scoped to it. It does NOT define the agents' behavior (the directories do).
+THE ROSTER IS ONE FILE, `promptgym/agent_personas.json`: an entry whose folder holds a `CLAUDE.md` is an agent. So an
+instance of another domain is another roster and other folders, and no change to the program.
 """
 from __future__ import annotations
 
-import os
+import json
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-try:  # package-relative (application.promptworld.promptgym)
-    from .p_main_agent import ClaudePMainAgent
-except ImportError:  # script / standalone (run from the promptworld root)
-    from p_main_agent import ClaudePMainAgent
+import settings
+from p_main_agent import ClaudePMainAgent, with_imports
 
-# The claude-code component types. Each has an AIOS directory promptgym/<type>/.
-# `cave_team` is the Cave Teamwizard: builds + calls cave-teams (the programmatic, mixed-model,
-# watchable teams library) — distinct from `team` (the native TeamCreate Teamwizard).
-COMPONENT_TYPES: List[str] = [
-    "skill", "mcp", "harness", "operating_system", "prompt", "team", "cave_team", "workflow",
-]
-
-# promptgym/ lives next to this file (application/promptworld/promptgym/).
-PROMPTGYM_ROOT = Path(__file__).resolve().parent / "promptgym"
-
-# The shared universal-worker subagent: a generic specialized build hand EVERY gym agent can
-# call (a CEO-mirror WITHOUT the CEO's omniscient prompt — option B). ONE canonical definition,
-# provisioned (symlinked) into each scoped agent's <config>/agents/ at agent init.
-UNIVERSAL_WORKER_SRC = PROMPTGYM_ROOT / "universal-worker.md"
-
+LEAD = "ceo"                      # the lead's alias: its conversations, its routes and its entry in the roster
+PERSONAS = "agent_personas.json"
+WORKER = "universal-worker.md"    # the subagent every wizard may hand a piece of work to
 
 
 class PromptGym:
-    """Registry + runner for the per-type AIOS-directory agents.
+    """The wizards of one instance: who they are, and a turn of any of them."""
 
-    Each agent is lazily built and cached: a ClaudePMainAgent with cwd = promptgym/<type>/
-    (and NO CLAUDE_CONFIG_DIR), so claude auto-injects that dir's CLAUDE.md (project memory)
-    and its .claude/{skills,rules,agents} — the dir IS the AIOS, exactly like the CEO.
-    """
-
-    def __init__(self, root: Optional[os.PathLike | str] = None):
-        self.root = Path(root).resolve() if root is not None else PROMPTGYM_ROOT
+    def __init__(self, root: Optional[Path | str] = None):
+        """`root` is the folder that holds the wizards' folders; the instance's `promptgym/` when not given."""
+        self.root = Path(root or settings.instance() / "promptgym").resolve()
         self._agents: Dict[str, ClaudePMainAgent] = {}
 
-    # ---- directory mapping -----------------------------------------------------
+    # ---- the roster --------------------------------------------------------------
+    def personas(self) -> Dict[str, Dict[str, Any]]:
+        """The roster file, read anew each time, so a name changed there is shown at the next look; empty when the file
+        is not there. What cannot be read as a roster is said, since an instance with no agents is no instance."""
+        path = self.root / PERSONAS
+        if not path.exists():
+            return {}
+        try:
+            table = json.loads(path.read_text(encoding="utf-8"))
+            return {a: dict(e) for a, e in table.items() if not a.startswith("_")}
+        except (ValueError, TypeError, AttributeError) as err:
+            raise ValueError(f"{path} is not a roster of agents: {err}") from None
+
     def agent_dir(self, ctype: str) -> Path:
-        """The AIOS directory for a component type (promptgym/<type>/)."""
         return self.root / ctype
 
     def types(self) -> List[str]:
-        """The component types that actually have an AIOS dir with a CLAUDE.md on disk."""
-        return [t for t in COMPONENT_TYPES if (self.agent_dir(t) / "CLAUDE.md").exists()]
+        """The crafts of this instance, in the roster's order."""
+        return [a for a in self.personas() if a != LEAD and (self.agent_dir(a) / "CLAUDE.md").is_file()]
 
-    # ---- provisioning ----------------------------------------------------------
-    def _provision_aios(self, agent_dir: str) -> None:
-        """Provision the universal-worker subagent INTO an AIOS dir's `.claude/agents/`.
+    def researches(self, ctype: str) -> bool:
+        """Whether the Gym may research a craft's specs by itself."""
+        return self.personas().get(ctype, {}).get("auto_research", True) is not False
 
-        doc-mirror skills, hooks, and rules are now provided by the doc-mirror PLUGIN, loaded via
-        the SDK `plugins=` option in `p_main_agent.py` `_build_options`. They arrive namespaced as
-        `doc-mirror:<skill>` and do NOT need symlinks here — symlinking them was redundant and
-        caused double-loading (bare `doc-mirror-boot` + namespaced `doc-mirror:doc-mirror-boot`).
+    def roster(self) -> List[Dict[str, Any]]:
+        """Every agent as the page lists it, the lead first."""
+        table, crafts = self.personas(), self.types()
+        return [{"alias": a, "lead": a == LEAD, "label": e.get("label") or e.get("name") or a, "color": e.get("color") or "#232a32",
+                 "auto_research": self.researches(a), "panels": [p for p in e.get("panels") or [] if isinstance(p, str)],
+                 "prompt": "promptgym/archwizard.md" if a == LEAD else f"promptgym/{a}/CLAUDE.md"}
+                for a, e in sorted(table.items(), key=lambda item: item[0] != LEAD) if a == LEAD or a in crafts]
 
-        This method now ONLY symlinks the shared universal-worker subagent into
-        `<dir>/.claude/agents/` so the scoped agent can delegate build work to it (uniform
-        capability, no CEO-prompt inheritance — option B).
+    # ---- the agents --------------------------------------------------------------
+    def _set_worker(self, folder: Path) -> None:
+        """Writes the shared worker into a wizard's `.claude/agents/`, its imports written out, since Claude Code takes a
+        subagent's definition as it stands."""
+        source = self.root / WORKER
+        if source.is_file():
+            home = folder / ".claude" / "agents"
+            home.mkdir(parents=True, exist_ok=True)
+            target = home / WORKER
+            target.unlink(missing_ok=True)   # a link left there would have the write change what it points at
+            target.write_text(with_imports(source), encoding="utf-8")
 
-        Best-effort + idempotent (symlink-if-absent, never raises). The symlink points at THIS
-        environment's canonical source, so it is runtime, env-specific setup (gitignored —
-        the monorepo root ignores every `.claude/`), regenerated per environment.
-        """
-        cfg = Path(agent_dir) / ".claude"
-        # (2) universal-worker subagent -> <dir>/.claude/agents/universal-worker.md
-        try:
-            if UNIVERSAL_WORKER_SRC.exists():
-                agents_dst = cfg / "agents"
-                agents_dst.mkdir(parents=True, exist_ok=True)
-                link = agents_dst / "universal-worker.md"
-                if not link.exists():
-                    try:
-                        link.symlink_to(UNIVERSAL_WORKER_SRC)
-                    except OSError:
-                        import shutil
-                        shutil.copy2(UNIVERSAL_WORKER_SRC, link)
-        except Exception:
-            pass
-
-    # ---- the agents ------------------------------------------------------------
     def agent(self, ctype: str) -> ClaudePMainAgent:
-        """Lazily build (and cache) the AIOS agent for a type, scoped + ISOLATED to its directory.
-
-        cwd = the AIOS dir; the SDK-backed ClaudePMainAgent defaults to setting_sources=["project"],
-        so claude loads ONLY that dir's CLAUDE.md (project memory) + .claude/{skills,rules,agents}
-        (the agent's identity + capabilities) and EXCLUDES the host user-level ~/.claude. (Mirrors
-        the CEO; CLAUDE_CONFIG_DIR is gone.) OAuth creds still come from ~/.claude (auth, not a
-        setting source). The convo registry is shared (one convos.json under the gym root) keyed by
-        the type alias. doc-mirror + the universal-worker subagent are provisioned into the dir's
-        .claude/ before first use.
-        """
-        if ctype not in COMPONENT_TYPES:
-            raise ValueError(f"unknown component type: {ctype!r}")
+        """The wizard of a craft, the same one each time, its folder the whole of what it is."""
         if ctype not in self._agents:
-            d = str(self.agent_dir(ctype))
-            self._provision_aios(d)  # universal-worker into <dir>/.claude/agents/ (doc-mirror comes from the plugin)
-            self._agents[ctype] = ClaudePMainAgent(
-                alias=ctype,
-                cwd=d,  # cwd-only scoping: <dir>/CLAUDE.md + <dir>/.claude/ auto-inject (no config_dir)
-                registry_path=str(self.root / ".promptgym" / "convos.json"),
-            )
-            self._agents[ctype].create_session()
+            if ctype not in self.types():
+                raise ValueError(f"there is no craft {ctype!r} here; there are: {', '.join(self.types())}")
+            folder = self.agent_dir(ctype)
+            self._set_worker(folder)
+            wizard = ClaudePMainAgent(alias=ctype, cwd=str(folder))
+            wizard.create_session()
+            self._agents.setdefault(ctype, wizard)
         return self._agents[ctype]
 
-    def run(
-        self,
-        ctype: str,
-        request: str,
-        on_event: Optional[Callable[[dict], None]] = None,
-    ) -> Dict[str, object]:
-        """Run ONE turn on the type's AIOS agent (scoped to its dir) and return its reply.
-
-        on_event (optional) streams the turn's live events — the server passes
-        broadcast_event(ctype, ev) so the gym agent's stream is gallery-ready on /ws,
-        tagged with the component type. Returns {reply, type, dir}.
-        """
+    def run(self, ctype: str, request: str, on_event: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
+        """One turn of a craft's wizard in the person's own conversation with it: what it said, and whether it was an
+        answer."""
         agent = self.agent(ctype)
-        reply = agent.send_and_wait(request, on_event=on_event)
-        return {"reply": reply, "type": ctype, "dir": str(self.agent_dir(ctype))}
+        reply, ok = agent.turn(request, on_event=on_event)
+        return {"reply": reply, "ok": ok, "type": ctype, "dir": str(self.agent_dir(ctype))}
 
 
-__all__ = ["PromptGym", "COMPONENT_TYPES", "PROMPTGYM_ROOT"]
+__all__ = ["PromptGym", "LEAD", "PERSONAS"]

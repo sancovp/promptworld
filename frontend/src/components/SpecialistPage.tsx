@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { AgentWindow } from "./AgentWindow";
-import { FileExplorer } from "./FileExplorer";
+import { Beside } from "./Beside";
 import { AgentAvatar } from "./AgentAvatar";
-import { SPECIALISTS } from "../agents";
+import { LEAD, SPECIALISTS } from "../agents";
 import { useAgentProfile } from "../agentProfiles";
 import { agentLabel } from "../agents";
 import {
@@ -25,9 +25,9 @@ function SpecialistOption({ alias }: { alias: string }) {
 }
 
 /** SPECIALIST page — choose ONE specialist (shadcn Select, now with avatar + display name) → that
- *  specialist's chat + the Monaco editor. The chat keeps its history (chatStore) across selections. */
+ *  specialist's chat, and beside it the workspace and its panels. The chat keeps its history (chatStore) across selections. */
 export function SpecialistPage() {
-  const [alias, setAlias] = useState(SPECIALISTS[0].alias);
+  const [alias, setAlias] = useState(SPECIALISTS[0]?.alias ?? LEAD);
   return (
     <div className="page page-split">
       <section className="page-chat">
@@ -51,7 +51,7 @@ export function SpecialistPage() {
         </div>
       </section>
       <section className="page-editor">
-        <FileExplorer />
+        <Beside alias={alias} />
       </section>
     </div>
   );

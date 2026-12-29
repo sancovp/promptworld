@@ -1,15 +1,16 @@
 import { AgentWindow } from "./AgentWindow";
-import { FileExplorer } from "./FileExplorer";
+import { Beside } from "./Beside";
+import { LEAD } from "../agents";
 
-/** MAIN page — only the CEO chat + the Monaco editor, side by side. */
+/** MAIN page — the lead's chat, and beside it the workspace and the lead's panels. */
 export function MainPage() {
   return (
     <div className="page page-split">
       <section className="page-chat">
-        <AgentWindow alias="ceo" />
+        <AgentWindow alias={LEAD} />
       </section>
       <section className="page-editor">
-        <FileExplorer />
+        <Beside alias={LEAD} />
       </section>
     </div>
   );

@@ -2,7 +2,7 @@
 name: universal-worker
 description: A general-purpose specialized build worker. Use to delegate ONE focused build/critique/implementation task — author or edit a component, run a check, produce an artifact — within the current agent's directory and domain. It does exactly the task it is given and reports the artifact. Every PromptGym AIOS agent can call it for uniform build capability.
 tools: Bash, Read, Write, Edit, Glob, Grep
-model: sonnet
+model: inherit
 ---
 @global-context.md
 

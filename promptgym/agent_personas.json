@@ -1,39 +1,12 @@
 {
- "_comment": "Per-agent DISPLAY NAME + AVATAR config (V2 #48). HOT-RELOADING: the server reads this live on each profile request (no restart, not baked into code) \u2014 edit a name or avatar filename here and it takes effect immediately, unless a user has set their own via the profile editor (a user override always wins). Avatars are filenames under promptgym/avatars/. Current theme: the Wizards' Tower (Isaac 2026-07-10 \u2014 the app is the first SkillWizard; roles are Wizards, not Wrights). Re-theme freely by editing this file + each persona's promptgym/<type>/CLAUDE.md voice.",
- "ceo": {
-  "name": "Archwizard",
-  "avatar": "ceo.png"
- },
- "skill": {
-  "name": "Skillwizard",
-  "avatar": "skill.png"
- },
- "mcp": {
-  "name": "Toolwizard",
-  "avatar": "mcp.png"
- },
- "prompt": {
-  "name": "Promptwizard",
-  "avatar": "prompt.png"
- },
- "harness": {
-  "name": "Harnesswizard",
-  "avatar": "harness.png"
- },
- "team": {
-  "name": "Teamwizard",
-  "avatar": "team.png"
- },
- "cave_team": {
-  "name": "Cave Teamwizard",
-  "avatar": "team.png"
- },
- "workflow": {
-  "name": "Flowwizard",
-  "avatar": "workflow.png"
- },
- "operating_system": {
-  "name": "Systemwizard",
-  "avatar": "operating_system.png"
- }
+ "_comment": "The agents of this instance, the lead (`ceo`) first. An entry is an agent when promptgym/<alias>/CLAUDE.md is there, the lead aside. `name` and `avatar` (a file under promptgym/avatars/) are what the page shows until a user sets their own; `label` and `color` stand in until the name has loaded; `auto_research: false` keeps the Gym from researching a craft by itself; `panels` are shown beside its window: `skills`, `team`, `tools` and `scores` of the library, any other name the file panels/<name>.js of the instance. Edit names and avatars and reload the page; an agent added or taken out counts from the next start.",
+ "ceo": {"name": "Archwizard", "avatar": "ceo.png", "label": "Archwizard", "color": "#1d4ed8"},
+ "skill": {"name": "Skillwizard", "avatar": "skill.png", "label": "Skill", "color": "#2a9c68", "panels": ["skills", "scores"]},
+ "mcp": {"name": "Toolwizard", "avatar": "mcp.png", "label": "MCP", "color": "#a855f7", "panels": ["tools", "scores"]},
+ "harness": {"name": "Harnesswizard", "avatar": "harness.png", "label": "Harness", "color": "#f59e0b"},
+ "operating_system": {"name": "Systemwizard", "avatar": "operating_system.png", "label": "Operating System", "color": "#ef4444", "panels": ["skills", "team"]},
+ "prompt": {"name": "Promptwizard", "avatar": "prompt.png", "label": "Prompt", "color": "#06b6d4", "panels": ["scores"]},
+ "team": {"name": "Teamwizard", "avatar": "team.png", "label": "Team", "color": "#ec4899", "auto_research": false, "panels": ["team"]},
+ "cave_team": {"name": "Cave Teamwizard", "avatar": "team.png", "label": "Cave Team", "color": "#e3b341"},
+ "workflow": {"name": "Flowwizard", "avatar": "workflow.png", "label": "Workflow", "color": "#84cc16"}
 }

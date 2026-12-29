@@ -1,86 +1,92 @@
-"""promptworld_automations — the THIN PromptWorld layer over CAVE's REAL automation engine.
+"""promptworld_automations — an instance's schedules, over CAVE's own engine.
 
-PromptWorld does NOT have its own cron/heartbeat engine. Its agent is a CAVEAgent subclass, so
-`pw.automation_registry` (an `AutomationRegistry`) is already loaded at boot and CAVEAgent's Heart
-already runs a 60s `cron_scheduler` tick → `fire_due_automations()` (cave/core/cave_agent.py). This
-module is ONLY:
+CAVE keeps the jobs (`AutomationRegistry`), and its clock, one tick a minute, fires those that are due. This module makes a
+job that asks for a turn of an agent, and lists, switches, fires and takes away jobs for the page. It does not go through
+CAVE's `Calendar`, which takes cron expressions alone: an interval is the page's own first choice.
 
-  1. a CODE-POINTER bridge (`fire_agent_turn`) that a CronAutomation fires to RUN AN AGENT TURN — it
-     POSTs to PromptWorld's own loopback `/api/chat` (CEO) or `/api/gym/{alias}` (a specialist). It
-     dispatches on a daemon thread so the Heart tick NEVER blocks on a multi-second model turn (the
-     conductor heartbeat avoids blocking by writing to a file inbox; we avoid it by fire-and-forget).
-     This mirrors `cave/core/mixins/heartbeat_cron.conductor_heartbeat_fire` — same idea, PromptWorld
-     delivery surface.
-
-  2. small helpers to BUILD / LIST / TOGGLE / REMOVE automations through CAVE's real
-     `AutomationRegistry` + `Automation.create()` factory (the exact path `Calendar` uses) — WITHOUT
-     going through `Calendar.schedule`, because that validates the schedule with `croniter` (absent in
-     the image) and only accepts 5-field cron expressions. PromptWorld defaults to INTERVAL schedules
-     (`"every:<seconds>"`), which CAVE's SDNA `CronJob.is_due()` handles with NO extra dependency.
-
-Schedule format reused from CAVE/SDNA:
-  - interval: ``"every:300"`` (fires every 300s) — the default, no croniter needed.
-  - cron expr: ``"0 3 * * *"`` — ONLY fires if `croniter` is installed (else `is_due()` returns False).
+A schedule is `every:<seconds>`, or a cron expression of five fields, which needs `croniter`.
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import urllib.request
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+import settings
+
+from .access import HEADER
+
 logger = logging.getLogger(__name__)
+SHORTEST = 10   # seconds; CAVE's clock looks once a minute, so a shorter one fires no sooner
 
 
-# --------------------------------------------------------------------------- code-pointer bridge
-def fire_agent_turn(
-    url: Optional[str] = None,
-    prompt: str = "",
-    alias: str = "ceo",
-    name: str = "",
-    **kwargs: Any,
-) -> Dict[str, Any]:
-    """CronAutomation code-pointer: run ONE real agent turn by POSTing to PromptWorld's own HTTP
-    surface (loopback). Dispatched on a daemon thread so the Heart tick returns immediately and is
-    never blocked by a multi-second MiniMax turn. Returns a 'dispatched' marker synchronously.
+# --------------------------------------------------------------------------- a job's own act
+_WAITING: set = set()   # the jobs whose last turn has not ended
+_ASKING = threading.Lock()
 
-    code_args supply: url (the loopback endpoint, e.g. http://127.0.0.1:3858/api/chat), prompt,
-    alias, name. The route bakes `url` in at create time so this pointer needs no global state.
-    """
-    if not url or not prompt:
-        return {"status": "error", "error": "fire_agent_turn requires url + prompt in code_args"}
 
-    def _post() -> None:
+def fire_agent_turn(route: str = "", prompt: str = "", alias: str = "", name: str = "", **_: Any) -> Dict[str, Any]:
+    """What CAVE's clock runs when a job is due: asks this server for a turn, at the job's route. It hands the asking to
+    a thread, so the clock is not held by a turn. A job whose last turn has not ended is passed over: its turns would
+    pile up, each holding a place of the server's. Where the server stands and its key are the environment's, never the
+    job's file."""
+    here = os.environ.get("PROMPTWORLD_URL")
+    if not here or not route or not prompt:
+        return {"status": "error", "error": "a job needs a route, a prompt and a server at work"}
+
+    with _ASKING:
+        if name in _WAITING:
+            return {"status": "passed over", "name": name, "alias": alias, "error": "the turn before it has not ended"}
+        _WAITING.add(name)
+
+    def ask() -> None:
+        # `/api/chat` reads `message`, a wizard's route `request`; a research route reads neither
+        body = json.dumps({"message": prompt, "request": prompt}).encode("utf-8")
+        headers = {"Content-Type": "application/json", **({HEADER: settings.get("key")} if settings.get("key") else {})}
         try:
-            # send BOTH keys so one pointer serves CEO /api/chat ("message") AND
-            # gym /api/gym/{alias} ("request") uniformly
-            body = json.dumps({"message": prompt, "request": prompt}).encode("utf-8")
-            req = urllib.request.Request(
-                url, data=body, headers={"Content-Type": "application/json"}, method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=600) as resp:  # noqa: S310 (loopback only)
-                resp.read()
-            logger.info("PromptWorld automation '%s' fired a turn for '%s' via %s", name, alias, url)
-        except Exception as e:  # noqa: BLE001
-            logger.error("PromptWorld automation '%s' turn failed (%s): %s", name, alias, e)
+            with urllib.request.urlopen(urllib.request.Request(here + route, data=body, headers=headers, method="POST"),
+                                        timeout=4 * settings.get("turn_seconds")) as answer:
+                answer.read()
+            logger.info("the job '%s' had a turn of '%s'", name, alias)
+        except Exception as err:  # noqa: BLE001
+            logger.error("the job '%s' had no turn of '%s': %s", name, alias, err)
+        finally:
+            _WAITING.discard(name)
 
-    threading.Thread(target=_post, daemon=True).start()
-    return {"status": "dispatched", "name": name, "alias": alias, "url": url}
+    threading.Thread(target=ask, daemon=True).start()
+    return {"status": "dispatched", "name": name, "alias": alias, "route": route}
 
 
-# --------------------------------------------------------------------------- registry helpers
-def _normalize_schedule(schedule: Optional[str], interval_seconds: Optional[int]) -> str:
-    """Produce a CAVE/SDNA schedule string. Prefer an explicit `schedule`; else build an interval
-    `"every:<seconds>"` (the no-croniter-needed default). Falls back to every:900."""
-    if schedule and str(schedule).strip():
-        return str(schedule).strip()
+# --------------------------------------------------------------------------- the jobs
+def _croniter():
     try:
-        secs = int(interval_seconds) if interval_seconds is not None else 900
-    except (TypeError, ValueError):
-        secs = 900
-    secs = max(10, secs)
-    return f"every:{secs}"
+        from croniter import croniter
+        return croniter
+    except ImportError:
+        return None
+
+
+def normalize_schedule(schedule: Optional[str], interval_seconds: Optional[int] = None) -> str:
+    """A schedule CAVE's clock fires; every fifteen minutes when nothing is said. ValueError, saying why, for one it
+    would never fire or could not count through."""
+    text = str(schedule or "").strip()
+    if not text:
+        text = f"every:{900 if interval_seconds is None else interval_seconds}"
+    if text.startswith("every:"):
+        try:
+            return f"every:{max(SHORTEST, int(text.split(':', 1)[1]))}"
+        except ValueError:
+            raise ValueError(f"{text!r} is no interval: write every:<seconds>") from None
+    croniter = _croniter()
+    if croniter is None:
+        raise ValueError("cron expressions need the croniter package here; use every:<seconds>")
+    if len(text.split()) != 5 or not croniter.is_valid(text):
+        raise ValueError(f"{text!r} is no schedule: write every:<seconds>, or a cron expression of five fields")
+    return text
 
 
 def schema_dict(
@@ -88,33 +94,29 @@ def schema_dict(
     *,
     prompt: str,
     alias: str,
-    loopback_url: str,
-    schedule: Optional[str] = None,
-    interval_seconds: Optional[int] = None,
+    route: str,
+    schedule: str,
     description: str = "",
     enabled: bool = True,
 ) -> Dict[str, Any]:
-    """Build the AutomationSchema dict for a PromptWorld agent-turn cron (fires `prompt` at the
-    target agent on the schedule, via the loopback bridge code-pointer)."""
-    sched = _normalize_schedule(schedule, interval_seconds)
+    """A job in CAVE's own form: `prompt` asked of an agent at `route` whenever `schedule` is due."""
     return {
         "name": name,
-        "description": description or f"Run a turn for '{alias}' on {sched}",
-        "schedule": sched,
+        "description": description or f"Run a turn for '{alias}' on {schedule}",
+        "schedule": schedule,
         "code_pointer": "server.promptworld_automations.fire_agent_turn",
-        "code_args": {"url": loopback_url, "prompt": prompt, "alias": alias, "name": name},
+        "code_args": {"route": route, "prompt": prompt, "alias": alias, "name": name},
         "enabled": enabled,
         "tags": ["promptworld", f"agent:{alias}"],
     }
 
 
 def register_automation(registry: Any, schema_dict_: Dict[str, Any]) -> Dict[str, Any]:
-    """Create a live CronAutomation from a schema dict via CAVE's `Automation.create()` factory and
-    register + persist it in the REAL registry (the same path Calendar uses, minus croniter)."""
+    """Makes a job, puts it on CAVE's clock and keeps its file; one of the same name is replaced."""
     from cave.core.automation import Automation, AutomationSchema
 
     schema = AutomationSchema.from_dict(schema_dict_)
-    auto = Automation.create(schema=schema)  # interval → CronAutomation; no croniter needed
+    auto = Automation.create(schema=schema)
     registry.register(auto)
     registry.save_schema(schema)
     return _describe(auto)
@@ -136,7 +138,7 @@ def _describe(auto: Any) -> Dict[str, Any]:
 
 
 def list_automations(registry: Any) -> List[Dict[str, Any]]:
-    """All registered automations, newest-schedule-agnostic, described for the UI."""
+    """Every job, as the page shows it."""
     return [_describe(a) for a in registry.automations.values()]
 
 
@@ -146,15 +148,13 @@ def get_automation(registry: Any, name: str) -> Optional[Dict[str, Any]]:
 
 
 def set_enabled(registry: Any, name: str, enabled: bool) -> Optional[Dict[str, Any]]:
-    """Enable/disable an automation. Flips schema.enabled, persists, and REBUILDS the live instance
-    (the SDNA CronJob copies `enabled` at build time, so a rebuild is needed for is_due() to see it).
-    """
+    """Switches a job on or off and keeps it so. The job is made anew, since what the clock reads was taken from its
+    schema when it was made."""
     auto = registry.get(name)
     if not auto:
         return None
     auto.schema.enabled = bool(enabled)
     registry.save_schema(auto.schema)
-    # rebuild the live instance so its CronJob picks up the new enabled flag
     from cave.core.automation import Automation
     fresh = Automation.create(schema=auto.schema)
     registry.register(fresh)
@@ -162,64 +162,42 @@ def set_enabled(registry: Any, name: str, enabled: bool) -> Optional[Dict[str, A
 
 
 def remove_automation(registry: Any, name: str) -> bool:
-    """Unregister + delete the persisted schema JSON."""
+    """Takes a job off the clock and its file away."""
+    file = registry.schema_path(name)
     removed = registry.unregister(name)
-    try:
-        json_path = registry._dir / f"{name}.json"
-        if json_path.exists():
-            json_path.unlink()
-    except Exception:  # noqa: BLE001
-        pass
+    file.unlink(missing_ok=True)
     return bool(removed)
 
 
-def view(registry: Any, days: int = 7, now: Optional[Any] = None) -> List[Dict[str, Any]]:
-    """Upcoming fire times over the next `days`, across ALL enabled automations — handling BOTH
-    interval ("every:N", computed from last_run/now) AND 5-field cron expressions (via croniter, if
-    installed; else cron-expr automations are skipped). Returns [{time, name, schedule}] sorted by time.
-    (Calendar.view only covers cron-exprs; this also covers PromptWorld's interval default.)"""
-    from datetime import datetime, timedelta
-
+def view(registry: Any, days: int = 7, now: Optional[datetime] = None, most: int = 200) -> List[Dict[str, Any]]:
+    """The next fires of every job that is on, soonest first, within `days` and at most `most` of them."""
     base = now or datetime.now()
     end = base + timedelta(days=max(1, int(days)))
-    events: List[Dict[str, Any]] = []
-    try:
-        from croniter import croniter as _croniter
-    except ImportError:
-        _croniter = None
-
-    for auto in registry.automations.values():
-        s = auto.schema
-        if not s.enabled or not s.schedule:
+    croniter, events = _croniter(), []
+    for auto in list(registry.automations.values()):
+        job = auto.schema
+        if not job.enabled or not job.schedule:
             continue
-        sched = s.schedule
-        if sched.startswith("every:"):
-            try:
-                secs = int(sched.split(":", 1)[1])
-            except (ValueError, IndexError):
+        try:
+            if job.schedule.startswith("every:"):
+                step = timedelta(seconds=max(SHORTEST, int(job.schedule.split(":", 1)[1])))
+                last = getattr(auto, "last_run", None)
+                last = last.astimezone().replace(tzinfo=None) if last and last.tzinfo else last
+                first = max(base, (last or base) + step)
+                times = [first + step * n for n in range(most)]
+            elif croniter is not None:
+                following = croniter(job.schedule, base)
+                times = [following.get_next(datetime) for _ in range(most)]
+            else:
                 continue
-            t = (auto.last_run or base) + timedelta(seconds=secs)
-            while t <= end:
-                if t >= base:
-                    events.append({"time": t.isoformat(), "name": s.name, "schedule": sched})
-                t = t + timedelta(seconds=secs)
-        elif _croniter is not None:
-            try:
-                it = _croniter(sched, base)
-                while True:
-                    nxt = it.get_next(datetime)
-                    if nxt > end:
-                        break
-                    events.append({"time": nxt.isoformat(), "name": s.name, "schedule": sched})
-            except Exception:  # noqa: BLE001
-                continue
-    events.sort(key=lambda e: e["time"])
-    return events[:200]
+        except (ValueError, KeyError):   # a job file written by hand, with a schedule that is none
+            continue
+        events += [{"time": t.isoformat(), "name": job.name, "schedule": job.schedule} for t in times if t <= end]
+    return sorted(events, key=lambda e: e["time"])[:most]
 
 
 def fire_now(registry: Any, name: str) -> Optional[Dict[str, Any]]:
-    """Fire an automation immediately (the deterministic 'it actually fires' surface for the UI/E2E),
-    bypassing the schedule. Returns the fire result dict."""
+    """Runs a job's act now, due or not."""
     auto = registry.get(name)
     if not auto:
         return None
@@ -228,6 +206,7 @@ def fire_now(registry: Any, name: str) -> Optional[Dict[str, Any]]:
 
 __all__ = [
     "fire_agent_turn",
+    "normalize_schedule",
     "schema_dict",
     "register_automation",
     "list_automations",

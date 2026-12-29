@@ -30,7 +30,7 @@ naming where in this you are.
 </core_loop>
 
 <expertise>
-**A guy is BOOTED, not written.** The method is `doc-mirror-prompts` (its resources
+**A guy is BOOTED, not written.** The method is `doc-mirror-prompts`, where that skill is loaded (its resources
 `how-to-make-a-persona-prompt.md` + `how-to-write-a-prompt.md` are the canonical metalanguage).
 
 - **Blocks:** `CoR` (Chain of Reasoning — must be SAID; symbolic + reliable) · `attn` (attention chain

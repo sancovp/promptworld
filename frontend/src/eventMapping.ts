@@ -1,8 +1,7 @@
 /**
  * eventMapping — the LOAD-BEARING pure logic of the PromptWorld frontend.
  *
- * Maps the PromptWorld /ws live event stream (claude -p --output-format stream-json
- * events, re-broadcast by the server as {"alias","event"}) into assistant-ui
+ * Maps the live event stream of /ws, {"alias","event"}, each event in Claude Code's stream-json form, into assistant-ui
  * ThreadMessageLike content parts. Pure (no React/DOM) so it is unit-testable headlessly.
  *
  * stream-json event shapes consumed:
@@ -10,7 +9,7 @@
  *                                                      | {type:"thinking",thinking}
  *                                                      | {type:"tool_use",id,name,input} ] } }
  *   user      : { type:"user", message:{ content:[ {type:"tool_result",tool_use_id,content,is_error?} ] } }
- *   result    : { type:"result", subtype:"success", result:"..." }   (turn finished)
+ *   result    : { type:"result", subtype, result, is_error? }   (the turn is over)
  *   (system/init, thinking_tokens, compact_boundary, rate_limit_event are ignored here)
  *
  * assistant-ui ThreadMessageLike represents a tool call as ONE "tool-call" part that
@@ -95,6 +94,8 @@ export function reduceEvent(acc: AssistantAcc, ev: any): AssistantAcc {
     }
   } else if (type === "result") {
     done = true;
+    // a turn that failed ends with why, which nothing before it said
+    if (ev.is_error && typeof ev.result === "string" && ev.result) parts.push({ type: "text", text: ev.result });
   }
 
   return { parts, done };

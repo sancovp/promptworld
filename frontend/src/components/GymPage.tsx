@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Dumbbell, Plus, Play, Eye, FlaskConical, ClipboardList, FileText, Repeat, Globe, Square } from "lucide-react";
+import { Dumbbell, Plus, Play, Eye, FlaskConical, ClipboardList, FileText, Repeat, Tag, Square } from "lucide-react";
 import { AgentAvatar } from "./AgentAvatar";
 import { AgentWindow } from "./AgentWindow";
-import { ALL_AGENTS, agentLabel } from "../agents";
+import { ALL_AGENTS, LEAD, agentLabel, autoResearches } from "../agents";
 import {
   listSpecs,
   createSpec,
@@ -25,10 +25,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/u
 import { cn } from "@/lib/utils";
 
 /**
- * GymPage (V2 (g)) — the GYM MODULE: write SPECS, track each spec's STATUS through the lifecycle
+ * GymPage — the GYM MODULE: write SPECS, track each spec's STATUS through the lifecycle
  * (draft → active → measuring → done/abandoned), record OBSERVATIONS/measurements, and launch
  * RESEARCH-RUNS (dispatch a specialist against the spec; the reply is recorded back + streams live
- * over /ws via the existing chatStore/AgentWindow). NO mock: every action hits the live
+ * over /ws via the existing chatStore/AgentWindow). Every action is one of the
  * /api/gym-specs routes (server/gym_specs.py). Master/detail: a spec LIST on the left, the selected
  * spec's detail (status/observations/runs) on the right, mirroring the rest of the app's language.
  */
@@ -58,8 +58,8 @@ export function GymPage() {
   // create form
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
-  const [owner, setOwner] = useState("ceo");
-  const [assigned, setAssigned] = useState("ceo");
+  const [owner, setOwner] = useState(LEAD);
+  const [assigned, setAssigned] = useState(LEAD);
 
   // research-loop schedule input (for the selected spec)
   const [sched, setSched] = useState("every:3600");
@@ -69,9 +69,11 @@ export function GymPage() {
   const [obsMetric, setObsMetric] = useState("");
 
   // run-research controls (for the selected spec)
-  const [runAlias, setRunAlias] = useState("ceo");
+  const [runAlias, setRunAlias] = useState(LEAD);
   const [runRequest, setRunRequest] = useState("");
   const [lastReply, setLastReply] = useState("");
+  // whose window stands under the runs: the agent last sent, else the spec's researcher
+  const [watching, setWatching] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -163,6 +165,7 @@ export function GymPage() {
   const onRun = async () => {
     if (!selected || !runRequest.trim()) return;
     setBusy(true);
+    setWatching(runAlias);
     setStatus(`running ${runAlias} against ${selected.id}…`);
     setLastReply("");
     try {
@@ -180,11 +183,13 @@ export function GymPage() {
   const onResearchNow = async () => {
     if (!selected) return;
     setBusy(true);
+    setWatching(null);
     setStatus(`researching ${selected.id}…`);
     try {
       const res = await researchNow(selected.id);
       setSpecs((prev) => prev.map((s) => (s.id === res.spec.id ? res.spec : s)));
       if (res.skipped) setStatus(res.skipped);
+      else if (res.failed) setStatus(`research failed: ${res.failed}`);
       else setStatus(res.paper_added ? `paper added to ${res.spec.id}` : `research ran on ${res.spec.id}`);
     } catch (e: any) {
       setStatus("research error: " + e.message);
@@ -220,30 +225,30 @@ export function GymPage() {
     setBusy(false);
   };
 
-  // toggle one paper's published flag
+  // one paper's mark
   const onTogglePaper = async (paperId: string, next: boolean) => {
     if (!selected) return;
     setBusy(true);
     try {
       const updated = await updatePaper(selected.id, paperId, { published: next });
       setSpecs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-      setStatus(`paper ${next ? "published" : "unpublished"} on ${updated.id}`);
+      setStatus(`a paper of ${updated.id} is ${next ? "marked to publish: a mark here, nothing is sent" : "not marked any more"}`);
     } catch (e: any) {
       setStatus("paper error: " + e.message);
     }
     setBusy(false);
   };
 
-  // publish / unpublish the whole spec
+  // the whole spec's mark
   const onPublishSpec = async (next: boolean) => {
     if (!selected) return;
     setBusy(true);
     try {
       const updated = await publishSpec(selected.id, next);
       setSpecs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-      setStatus(`${updated.id}: ${next ? "published" : "unpublished"}`);
+      setStatus(`${updated.id} is ${next ? "marked to publish: a mark here, nothing is sent" : "not marked any more"}`);
     } catch (e: any) {
-      setStatus("publish error: " + e.message);
+      setStatus("mark error: " + e.message);
     }
     setBusy(false);
   };
@@ -251,6 +256,7 @@ export function GymPage() {
   // when the user opens a spec, pull its freshest copy (runs/observations may have grown elsewhere)
   const onSelect = async (id: string) => {
     setSelectedId(id);
+    setWatching(null);
     setLastReply("");
     await refreshSelected(id);
   };
@@ -343,7 +349,7 @@ export function GymPage() {
                   >
                     <div className="gym-spec-top">
                       <span className="gym-spec-title">{s.title}</span>
-                      {s.published && <span className="gym-published">published</span>}
+                      {s.published && <span className="gym-published">marked to publish</span>}
                       <span className={cn("gym-pill", "gym-st-" + s.status)}>{s.status}</span>
                     </div>
                     <div className="gym-spec-meta">
@@ -373,14 +379,14 @@ export function GymPage() {
               <section className="gym-card">
                 <div className="gym-detail-head">
                   <span className="gym-detail-title">{selected.title}</span>
-                  {selected.published && <span className="gym-published">published</span>}
+                  {selected.published && <span className="gym-published">marked to publish</span>}
                   <Button
                     size="sm"
                     variant="outline"
                     disabled={busy}
                     onClick={() => onPublishSpec(!selected.published)}
                   >
-                    <Globe size={14} className="mr-1" /> {selected.published ? "Unpublish spec" : "Publish spec"}
+                    <Tag size={14} className="mr-1" /> {selected.published ? "Take the mark off" : "Mark to publish"}
                   </Button>
                   <label className="gym-field gym-field-inline">
                     <span>Status</span>
@@ -413,7 +419,7 @@ export function GymPage() {
                 </div>
                 <div className="gym-loop">
                   <span className="gym-target"><AgentAvatar alias={selected.assigned_agent || selected.owner_alias} size={18} /> {agentLabel(selected.assigned_agent || selected.owner_alias)}</span>
-                  {(selected.assigned_agent || selected.owner_alias) === "team" ? (
+                  {!autoResearches(selected.assigned_agent || selected.owner_alias) ? (
                     <div className="gym-caveat">
                       Teams can't be auto-researched — a team must be run by the researcher.
                     </div>
@@ -439,13 +445,13 @@ export function GymPage() {
                   )}
                   <Button
                     size="sm"
-                    disabled={busy || (selected.assigned_agent || selected.owner_alias) === "team"}
+                    disabled={busy || !autoResearches(selected.assigned_agent || selected.owner_alias)}
                     onClick={onResearchNow}
                   >
                     <FlaskConical size={14} className="mr-1" /> Research now
                   </Button>
                 </div>
-                {selected.schedule && (selected.assigned_agent || selected.owner_alias) !== "team" && (
+                {selected.schedule && autoResearches(selected.assigned_agent || selected.owner_alias) && (
                   <div className="gym-loop-when">scheduled: {selected.schedule}</div>
                 )}
               </section>
@@ -467,14 +473,14 @@ export function GymPage() {
                           <div className="gym-paper-head">
                             <span className="gym-paper-title">{p.title}</span>
                             <span className="gym-paper-when">{fmtWhen(p.ts)}</span>
-                            {p.published && <span className="gym-published">published</span>}
+                            {p.published && <span className="gym-published">marked to publish</span>}
                             <Button
                               size="sm"
                               variant="outline"
                               disabled={busy}
                               onClick={() => onTogglePaper(p.id, !p.published)}
                             >
-                              <Globe size={14} className="mr-1" /> {p.published ? "Unpublish" : "Publish"}
+                              <Tag size={14} className="mr-1" /> {p.published ? "Take the mark off" : "Mark to publish"}
                             </Button>
                           </div>
                           <pre className="gym-paper-body">{p.body}</pre>
@@ -568,9 +574,9 @@ export function GymPage() {
                     {lastReply}
                   </div>
                 )}
-                {/* live stream of the assigned specialist (folds the same /ws as everywhere) */}
+                {/* the agent at work on this spec, as it works */}
                 <div className="gym-run-window">
-                  <AgentWindow alias={selected.assigned_agent || runAlias} />
+                  <AgentWindow alias={watching ?? selected.assigned_agent ?? runAlias} />
                 </div>
               </section>
 

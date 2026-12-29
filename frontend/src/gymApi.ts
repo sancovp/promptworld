@@ -129,7 +129,7 @@ export async function runResearch(
  *  returns `{spec, skipped}`. */
 export async function researchNow(
   id: string,
-): Promise<{ spec: GymSpec; paper_added?: boolean; skipped?: string }> {
+): Promise<{ spec: GymSpec; paper_added?: boolean; failed?: string; skipped?: string }> {
   return jfetch(`/api/gym-specs/${encodeURIComponent(id)}/research`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

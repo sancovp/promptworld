@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, Save, Trash2, X } from "lucide-react";
 import { AgentWindow } from "./AgentWindow";
-import { ALL_AGENTS, agentColor } from "../agents";
+import { TeamRunPanel } from "./TeamRunPanel";
+import { ALL_AGENTS, LEAD, agentColor } from "../agents";
+import { useRuns } from "../teamRunsApi";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -21,7 +23,7 @@ import {
 } from "../groupTemplatesApi";
 
 /**
- * GROUP page — SELECT ANY subset of the 8 agents → spawn their chat windows SIDE BY SIDE.
+ * GROUP page — SELECT ANY of the agents → spawn their chat windows SIDE BY SIDE.
  * Each window's ORDER, COLOR, and LABEL are editable, and the whole arrangement saves/reloads
  * as a NAMED template (persisted server-side via /api/group-templates).
  */
@@ -30,6 +32,8 @@ export function GroupPage() {
   const [templates, setTemplates] = useState<GroupTemplate[]>([]);
   const [saveName, setSaveName] = useState("");
   const [loaded, setLoaded] = useState<string>("");
+  const [openRun, setOpenRun] = useState<string | null>(null);
+  const run = useRuns().find((r) => r.id === openRun);
 
   const refresh = useCallback(async () => {
     setTemplates(await listTemplates());
@@ -142,8 +146,10 @@ export function GroupPage() {
         </div>
       </div>
 
+      <TeamRunPanel chosen={configs.map((c) => c.alias).filter((a) => a !== LEAD)} open={openRun} onOpen={setOpenRun} />
+
       {/* --- per-window settings: order / color / label --- */}
-      {configs.length > 0 && (
+      {!run && configs.length > 0 && (
         <div className="group-settings">
           {configs.map((c, i) => (
             <div key={c.alias} className="group-setting-row">
@@ -196,8 +202,14 @@ export function GroupPage() {
       )}
 
       {/* --- the side-by-side windows (in `configs` order) --- */}
-      <div className="group-windows" style={{ ["--n" as any]: Math.max(configs.length, 1) }}>
-        {configs.length === 0 ? (
+      <div className="group-windows" style={{ ["--n" as any]: Math.max(run ? run.members.length + 1 : configs.length, 1) }}>
+        {run ? (
+          [LEAD, ...run.members].map((who) => (
+            <div key={`${who}@${run.id}`} className="group-window-cell">
+              <AgentWindow alias={`${who}@${run.id}`} />
+            </div>
+          ))
+        ) : configs.length === 0 ? (
           <div className="group-empty">
             Select agents above to spawn their chat windows side by side.
           </div>

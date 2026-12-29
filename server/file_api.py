@@ -1,11 +1,7 @@
-"""file_api — workspace file operations for the PromptWorld Monaco explorer.
+"""file_api — the workbench's files, and nothing outside the workspace.
 
-SECURITY-CRITICAL: every operation is PATH-JAILED to the workspace root. The jail
-resolves the requested path under the root and rejects anything whose REAL (symlink-
-resolved) path is not inside the root — blocking ../ traversal, absolute paths, and
-symlink escapes. Plain Python I/O (no docker exec, no base64).
-
-Pure functions (root passed in) so the jail can be unit-tested in isolation.
+Every path asked for is resolved under the workspace's root, links followed, and refused when what it comes to lies
+outside: `../`, an address from the disk's root and a link that leads out alike. The root is given to each function.
 """
 from __future__ import annotations
 
@@ -13,48 +9,39 @@ import os
 from pathlib import Path
 from typing import Any, Dict
 
-# directories never walked / returned in the tree
+import settings
+
+# folders the tree leaves out: an instance's own records and what tools make, too much to show and nothing to edit
 SKIP_DIRS = {
-    "node_modules", ".git", "dist", "__pycache__", ".venv", "venv",
+    ".promptworld", "node_modules", ".git", "dist", "__pycache__", ".venv", "venv",
     ".mypy_cache", ".pytest_cache", ".vite", ".idea", ".cache",
 }
-MAX_FILE_BYTES = 1_000_000  # ~1MB: skip bigger files in the tree, reject on read
+MAX_FILE_BYTES = 1_000_000   # a larger file is neither listed nor read
 MAX_DEPTH = 12
+
+
+class Changed(Exception):
+    """The file is no longer what it was when it was read."""
 
 
 class PathJailError(Exception):
     """Raised when a requested path resolves outside the workspace root."""
 
 
-def resolve_workspace_root(pw: Any) -> Path:
-    """Workspace root: env PROMPTWORLD_WORKSPACE, else the ceo agent's cwd, else the
-    instance dir. Resolved to a real absolute path (symlinks collapsed)."""
-    env = os.environ.get("PROMPTWORLD_WORKSPACE")
-    if env:
-        return Path(env).resolve()
-    ma = getattr(pw, "main_agent", None)
-    cwd = getattr(ma, "cwd", None) if ma is not None else None
-    if cwd:
-        return Path(cwd).resolve()
-    return Path(getattr(pw, "promptworld_dir", ".")).resolve()
+def resolve_workspace_root(instance: Path) -> Path:
+    """The folder the workbench shows: the `workspace` setting, else the instance itself, whose files are its agents."""
+    return Path(settings.get("workspace") or instance).expanduser().resolve()
 
 
 def jail_resolve(root: Path, rel: str) -> Path:
-    """Resolve `rel` under `root` and PROVE the real path stays inside `root`.
-
-    Raises PathJailError on: None/empty-with-no-root-meaning, NUL bytes, absolute
-    paths (Path('/x') division resets to absolute → resolves outside), ../ traversal,
-    and symlink escapes (resolve() follows symlinks, so an escaping link resolves out).
-    strict=False so a not-yet-existing WRITE target still resolves (its parents are
-    still jailed). Returns the resolved absolute Path on success.
-    """
+    """The real path `rel` comes to under `root`, whether or not anything is there yet. PathJailError when it lies outside,
+    or is no path."""
     root = root.resolve()
     if rel is None:
         raise PathJailError("path required")
     if "\x00" in rel:
         raise PathJailError("invalid path")
     rel_clean = rel.strip()
-    # "" / "." / "./" mean the root itself
     candidate = root if rel_clean in ("", ".", "./") else (root / rel_clean)
     real = candidate.resolve()
     if real != root and root not in real.parents:
@@ -62,9 +49,17 @@ def jail_resolve(root: Path, rel: str) -> Path:
     return real
 
 
+def the_thing_itself(root: Path, rel: str) -> Path:
+    """The path of what stands at `rel` itself, for moving or deleting it: a link is the link, never what it leads to. The
+    folder it stands in is judged as any path is."""
+    named = Path((rel or "").strip())
+    if named.name in ("", ".", ".."):
+        return jail_resolve(root, rel)
+    return jail_resolve(root, str(named.parent)) / named.name
+
+
 def build_tree(root: Path) -> Dict[str, Any]:
-    """Recursive tree of the workspace (relative paths, dirs+files). Skips SKIP_DIRS,
-    files > MAX_FILE_BYTES, symlinks (avoid loops/escapes), and caps depth."""
+    """The workspace's folders and files, each path from the root. A link is left out, since it may lead out or around."""
     root = root.resolve()
 
     def walk(d: Path, depth: int):
@@ -75,7 +70,7 @@ def build_tree(root: Path) -> Dict[str, Any]:
             return out
         for child in children:
             if child.is_symlink():
-                continue  # never follow/list symlinks (loop + escape safety)
+                continue
             name = child.name
             try:
                 rel = str(child.relative_to(root))
@@ -101,8 +96,7 @@ def build_tree(root: Path) -> Dict[str, Any]:
 
 
 def read_file(root: Path, rel: str) -> Dict[str, Any]:
-    """Read a text file (path-jailed). Raises PathJailError / FileNotFoundError /
-    ValueError(binary|too large)."""
+    """A text file's content. ValueError for one that is not text or is too large."""
     real = jail_resolve(root, rel)
     if not real.exists() or not real.is_file():
         raise FileNotFoundError(rel)
@@ -115,21 +109,23 @@ def read_file(root: Path, rel: str) -> Dict[str, Any]:
     return {"path": rel, "content": data.decode("utf-8", errors="replace"), "size": size}
 
 
-def write_file(root: Path, rel: str, content: str) -> Dict[str, Any]:
-    """Write a text file (path-jailed). Creates parent dirs (which are themselves inside
-    the jail, since `real` is proven inside root). Raises PathJailError on escape."""
+def write_file(root: Path, rel: str, content: str, new: bool = False, was: Any = None) -> Dict[str, Any]:
+    """Writes a text file, making the folders it stands in. FileExistsError for a `new` one where something stands, and
+    Changed where `was`, the text it had when it was read, is given and it has another now; both leave it as it is."""
     real = jail_resolve(root, rel)
     if real == root.resolve():
         raise PathJailError("cannot write the workspace root itself")
     real.parent.mkdir(parents=True, exist_ok=True)
     text = content if isinstance(content, str) else str(content)
-    real.write_text(text, encoding="utf-8")
+    if was is not None and real.is_file() and real.read_bytes().decode("utf-8", errors="replace") != was:
+        raise Changed(rel)
+    with open(real, "x" if new else "w", encoding="utf-8", newline="") as file:   # its line endings are the text's own
+        file.write(text)
     return {"ok": True, "path": rel, "bytes": len(text.encode("utf-8"))}
 
 
 def make_dir(root: Path, rel: str) -> Dict[str, Any]:
-    """Create a directory (path-jailed). Idempotent (exist_ok). Raises PathJailError on
-    escape. Used by the editor's 'new folder' action."""
+    """Makes a folder; one that is there is left as it is."""
     real = jail_resolve(root, rel)
     if real == root.resolve():
         raise PathJailError("cannot create the workspace root itself")
@@ -138,15 +134,14 @@ def make_dir(root: Path, rel: str) -> Dict[str, Any]:
 
 
 def rename_path(root: Path, src: str, dst: str) -> Dict[str, Any]:
-    """Rename/move a file or dir from `src` to `dst` (BOTH path-jailed). Creates dst parent dirs.
-    Raises PathJailError on escape, FileNotFoundError if src missing, FileExistsError if dst exists."""
-    real_src = jail_resolve(root, src)
-    real_dst = jail_resolve(root, dst)
+    """Moves a file or folder. FileExistsError when something stands at `dst`."""
+    real_src = the_thing_itself(root, src)
+    real_dst = the_thing_itself(root, dst)
     if real_src == root.resolve() or real_dst == root.resolve():
         raise PathJailError("cannot rename the workspace root itself")
-    if not real_src.exists():
+    if not os.path.lexists(real_src):
         raise FileNotFoundError(src)
-    if real_dst.exists():
+    if os.path.lexists(real_dst):
         raise FileExistsError(dst)
     real_dst.parent.mkdir(parents=True, exist_ok=True)
     real_src.rename(real_dst)
@@ -154,16 +149,15 @@ def rename_path(root: Path, src: str, dst: str) -> Dict[str, Any]:
 
 
 def delete_path(root: Path, rel: str) -> Dict[str, Any]:
-    """Delete a file or directory (path-jailed, recursive for dirs). Raises PathJailError
-    on escape, FileNotFoundError if missing. Used by the editor's delete action."""
+    """Deletes a file, or a folder with all that is in it."""
     import shutil
 
-    real = jail_resolve(root, rel)
+    real = the_thing_itself(root, rel)
     if real == root.resolve():
         raise PathJailError("cannot delete the workspace root itself")
-    if not real.exists():
+    if not os.path.lexists(real):
         raise FileNotFoundError(rel)
-    if real.is_dir():
+    if real.is_dir() and not real.is_symlink():
         shutil.rmtree(real)
         kind = "dir"
     else:

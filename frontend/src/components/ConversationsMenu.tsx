@@ -5,7 +5,7 @@ import { startNewConversation, resumeConversation } from "../chatStore";
 import { cn } from "@/lib/utils";
 
 /**
- * ConversationsMenu — per-agent multi-conversation control (V2 convos-first). A small dropdown in
+ * ConversationsMenu — an agent's conversations. A small dropdown in
  * the AgentWindow header: lists this agent's past conversations (active one marked), a "New
  * conversation" button, and resumes a conversation on click (loads its transcript into the window).
  * Used by Main (ceo), Specialist (the chosen agent), and every Group window — all via AgentWindow.

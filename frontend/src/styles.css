@@ -5,32 +5,18 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 
 .app-header { padding: 14px 18px; border-bottom: 1px solid #1c2127; font-weight: 600; letter-spacing: .3px; }
 .app-header span { opacity: .5; font-weight: 400; }
-.app-main { flex: 1; min-height: 0; display: flex; }
-
-/* split: gallery | files */
-.split { flex: 1; min-height: 0; display: flex; }
 .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
-.pane-files { border-left: 1px solid #1c2127; }
-.pane-gallery { overflow: auto; }
-
-/* GALLERY — a responsive grid of per-agent windows */
-.gallery {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 10px;
-  padding: 10px;
-  align-content: start;
-}
 .agent-window {
   display: flex;
   flex-direction: column;
-  height: 320px;
+  height: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: hidden;
   background: #0e1217;
-  border: 1px solid #232a32;
+  border: 1px solid var(--agent-accent, #232a32);
   border-radius: 10px;
 }
-.agent-window.agent-ceo { grid-column: 1 / -1; height: 380px; border-color: #1d4ed8; }
 .agent-window.running { border-color: #2a9c68; }
 .agent-head {
   display: flex; align-items: center; gap: 6px;
@@ -41,10 +27,7 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .agent-dot { width: 8px; height: 8px; border-radius: 50%; background: #2a9c68; animation: pulse 1s infinite; }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
 /* The PREBUILT assistant-ui <Thread/> (root .aui-root) fills whatever pane/window holds it. */
-.agent-window .aui-root, .pane-gallery .aui-root, .pane .aui-root { flex: 1; min-height: 0; height: 100%; }
-
-/* The Monaco editor workbench (FileExplorer) is now a shadcn/Tailwind component (Card/Button/Input/
-   ScrollArea + lucide), so its CSS lives in Tailwind utilities — no hand-rolled explorer/editor CSS here. */
+.agent-window .aui-root, .pane .aui-root { flex: 1; min-height: 0; height: 100%; }
 
 /* The chat (thread/messages/bubbles/composer/code blocks/tool cards) is the PREBUILT
    @assistant-ui/react-ui <Thread/> + MarkdownText, styled by @assistant-ui/react-ui/styles/index.css.
@@ -54,14 +37,14 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .aui-md-ul { list-style: disc; padding-left: 1.5rem; margin: .5rem 0; }
 .aui-md-ol { list-style: decimal; padding-left: 1.5rem; margin: .5rem 0; }
 .aui-md-ul li, .aui-md-ol li { margin: .15rem 0; }
+/* a long path or word in what was asked breaks, and never widens the window */
+.aui-user-message-content { min-width: 0; overflow-wrap: anywhere; }
 .aui-md-h1 { font-size: 1.5em; font-weight: 700; margin: .6em 0 .3em; }
 .aui-md-h2 { font-size: 1.3em; font-weight: 700; margin: .6em 0 .3em; }
 .aui-md-h3 { font-size: 1.12em; font-weight: 600; margin: .5em 0 .25em; }
 
-/* === login hint + embedded terminal (the live `claude auth login` surface) === */
-.login-hint { padding: 8px 18px; background: #11161d; border-bottom: 1px solid #1c2127; font-size: 13px; color: #cdd6f4; }
-.login-hint code { background: #0b0e14; padding: 1px 6px; border-radius: 4px; color: #a6e3a1; }
-/* open terminal = fixed 300px band that neither grows nor shrinks; the .split above it (flex:1)
+/* === the terminal === */
+/* open terminal = fixed 300px band that neither grows nor shrinks; the page above it (flex:1)
    takes the rest. Collapsed (below) overrides to auto so only the title bar remains. */
 .pane-terminal { flex: 0 0 300px; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid #1c2127; background: #0b0e14; }
 .pane-title { display: flex; align-items: center; padding: 6px 12px; font-size: 12px; opacity: .7; border-bottom: 1px solid #1c2127; flex: none; }
@@ -70,16 +53,14 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .terminal-host .xterm, .terminal-host .xterm-viewport { height: 100% !important; }
 
 /* === terminal collapse toggle === collapsed = the band shrinks to ONLY its title bar (the
-   TerminalPanel is also unmounted in App.tsx), so the editor/gallery above reclaim the space. */
+   TerminalPanel is also unmounted in App.tsx), so the page above takes the space. */
 .pane-terminal.collapsed { flex: 0 0 auto; }
 .term-toggle { background: #1c2740; color: #cdd6f4; border: 1px solid #2a3a5a; border-radius: 4px; padding: 2px 10px; cursor: pointer; font-size: 12px; font-weight: 600; }
 .term-toggle:hover { background: #24365c; }
 .pane-title-note { margin-left: 8px; opacity: .65; }
 
 /* ============================================================================
-   3-PAGE LAYOUT (Main / Specialist / Group) behind an app-wide LEFT side panel.
-   Supersedes the old single-screen .split gallery. (Older .split/.pane-gallery/
-   .login-hint rules above are now unused but harmless.)
+   THE PAGES, behind the rail on the left.
    ============================================================================ */
 
 .app-shell { flex: 1; min-height: 0; display: flex; }
@@ -118,19 +99,10 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .page-toolbar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #1c2127; background: #0e1217; flex: none; }
 .page-toolbar-label { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; opacity: .6; }
 
-/* --- agent windows now FILL their container (the gallery grid is gone) --- */
-.agent-window { height: 100%; flex: 1 1 auto; min-height: 0; }
-.page-chat > .agent-window,
-.page-chat-body > .agent-window,
-.group-window-cell > .agent-window { height: 100%; }
-.page-chat .agent-window.agent-ceo,
-.group-window-cell .agent-window.agent-ceo { height: 100%; grid-column: auto; }
-.agent-window { border-color: var(--agent-accent, #232a32); }
-.agent-swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 .agent-head { color: #cdd6f4; }
 .agent-head-spacer { flex: 1 1 auto; }
 
-/* --- per-agent Conversations menu (V2 convos-first) — lives in the agent-head --- */
+/* --- per-agent Conversations menu — lives in the agent-head --- */
 .convos-menu { position: relative; text-transform: none; letter-spacing: 0; font-weight: 400; }
 .convos-toggle {
   display: flex; align-items: center; gap: 5px; max-width: 220px;
@@ -197,7 +169,18 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .group-window-cell { min-width: 0; min-height: 360px; display: flex; }
 .group-empty { grid-column: 1 / -1; display: grid; place-items: center; color: #6b7686; font-size: 14px; padding: 40px; }
 
-/* --- per-agent AVATAR + IDENTITY (V2 a/b) — the circle + display name in the agent-head --- */
+/* the lead's team: its bar, what was said in the run, its report */
+.team-run { border-bottom: 1px solid #1c2127; background: #0e1217; flex: none; }
+.team-run-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; }
+.team-run-bar > input { flex: 1 1 260px; }
+.team-run-trouble { padding: 0 12px 8px; color: #f38ba8; font-size: 13px; }
+.team-run-said { padding: 0 12px 10px; max-height: 26vh; overflow: auto; font-size: 13px; }
+/* a line each: the whole stands in the windows below */
+.team-run-line { color: #8b97a7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.team-run-report { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-run { font-size: 10px; font-weight: 600; color: #6b7686; }
+
+/* --- per-agent AVATAR + IDENTITY — the circle + display name in the agent-head --- */
 .agent-identity {
   display: flex; align-items: center; gap: 8px; min-width: 0;
   background: transparent; border: 1px solid transparent; border-radius: 8px;
@@ -214,7 +197,7 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .agent-avatar-img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .agent-avatar-initial { display: block; }
 
-/* --- per-agent PROFILE editor modal (V2 a/b/c) --- */
+/* --- per-agent PROFILE editor modal --- */
 .profile-backdrop {
   position: fixed; inset: 0; z-index: 200; display: grid; place-items: center;
   background: rgba(2,4,8,.62); backdrop-filter: blur(2px);
@@ -252,7 +235,7 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .specialist-option { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .specialist-option-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* --- idle-state avatar overlay (V2 #45 fold-in): the agent's AVATAR, not assistant-ui's 'A' --- */
+/* --- idle-state avatar overlay: the agent's AVATAR, not assistant-ui's 'A' --- */
 .agent-window { position: relative; }
 /* hide assistant-ui's default welcome avatar/letter inside an agent window (we render our own) */
 .agent-window .aui-thread-welcome-center .aui-avatar-root { display: none; }
@@ -264,7 +247,7 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .agent-idle-overlay .agent-avatar { box-shadow: 0 0 0 2px var(--avatar-accent, #232a32), 0 6px 20px rgba(0,0,0,.4); }
 .agent-idle-label { color: #6b7686; font-size: 13px; letter-spacing: .02em; }
 
-/* --- CRONS page (V2 f) --- */
+/* --- CRONS page --- */
 .page-crons { flex-direction: column; overflow: hidden; }
 .crons-head {
   display: flex; align-items: center; gap: 8px; flex: none;
@@ -311,7 +294,7 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .crons-event-name { color: #cdd6f4; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .crons-event-sched { color: #6b7686; font-size: 11px; }
 
-/* --- GYM page (V2 g) — specs / statuses / observations / research-runs --- */
+/* --- GYM page — specs / statuses / observations / research-runs --- */
 .page-gym { flex-direction: column; overflow: hidden; }
 .gym-head {
   display: flex; align-items: center; gap: 8px; flex: none;
@@ -424,3 +407,104 @@ body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; backgroun
 .gym-paper-title { flex: 1 1 auto; min-width: 0; color: #cdd6f4; font-weight: 600; font-size: 13px; }
 .gym-paper-when { color: #6b7686; font-family: ui-monospace, monospace; font-size: 11px; white-space: nowrap; }
 .gym-paper-body { color: #b7c0cf; font-size: 12px; white-space: pre-wrap; line-height: 1.55; max-height: 280px; overflow: auto; margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0e1217; border: 1px solid #1c2127; border-radius: 6px; padding: 9px 11px; }
+
+/* ============================================================================
+   BESIDE A WINDOW — the workspace and the panels of the agent's craft.
+   ============================================================================ */
+.beside { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
+.beside-tabs { display: flex; gap: 2px; padding: 6px 8px 0; background: #0e1217; border-bottom: 1px solid #1c2127; flex: none; }
+.beside-tab { padding: 6px 14px; font-size: 13px; color: #8b97a7; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; background: transparent; cursor: pointer; }
+.beside-tab:hover { color: #e6e8eb; }
+.beside-tab.active { color: #e6e8eb; background: #151a21; border-color: #1c2127; box-shadow: inset 0 2px 0 hsl(var(--primary)); }
+.beside-body { flex: 1; min-height: 0; min-width: 0; display: flex; }
+.beside-body > * { flex: 1 1 auto; min-width: 0; }
+
+.panel { overflow: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
+.panel-lead, .panel-none { color: #8b97a7; margin: 0; }
+.panel-none code { color: #a6e3a1; }
+.panel-card { border: 1px solid #1c2127; border-radius: 10px; background: #0e1217; padding: 10px 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.panel-card.wrong { border-color: #6a5520; }
+.panel-card > header { display: flex; align-items: baseline; gap: 10px; width: 100%; min-width: 0; }
+.panel-card p { margin: 0; overflow-wrap: anywhere; }
+.panel-name { background: none; border: 0; padding: 0; color: #89b4fa; font-weight: 600; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.panel-name:hover { text-decoration: underline; }
+.panel-note { color: #6b7686; font-size: 12px; overflow-wrap: anywhere; }
+.panel-wrong { color: #f5d27a; }
+.panel-own { border: 0; width: 100%; height: 100%; background: #fff; }
+
+/* a team drawn: the folder it leads from, and a line down to each member; many members are scrolled to, never wrapped */
+.panel-team { display: flex; flex-direction: column; align-items: center; padding: 6px 0 14px; }
+.panel-team-lead { position: relative; border: 1px solid #ec4899; border-radius: 10px; padding: 8px 14px; font-weight: 600; background: #1b1219; overflow-wrap: anywhere; }
+.panel-team-lead::after { content: ""; position: absolute; left: 50%; top: 100%; height: 18px; border-left: 1px solid #3a4150; }
+.panel-team-members { display: flex; max-width: 100%; overflow-x: auto; margin-top: 18px; }
+.panel-member { position: relative; flex: 1 1 220px; min-width: 160px; max-width: 260px; padding: 18px 6px 0; }
+.panel-member::before, .panel-member::after { content: ""; position: absolute; top: 0; border-top: 1px solid #3a4150; }
+.panel-member::before { left: 0; right: 50%; }
+.panel-member::after { left: 50%; right: 0; height: 18px; border-left: 1px solid #3a4150; }
+.panel-member:first-child::before, .panel-member:last-child::after { border-top-color: transparent; }
+
+.panel-tool { width: 100%; border-top: 1px solid #1c2127; padding-top: 8px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.panel-tool > span { color: #8b97a7; }
+.panel-tool label { display: flex; align-items: center; gap: 8px; width: 100%; }
+.panel-tool label > span { flex: 0 0 180px; color: #cdd6f4; font-family: ui-monospace, monospace; font-size: 12px; }
+.panel-tool pre { margin: 0; width: 100%; max-height: 240px; overflow: auto; white-space: pre-wrap; background: #0b0e14; border: 1px solid #1c2127; border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+
+/* what a judge gave */
+.score-said::first-letter { text-transform: uppercase; }
+.score { margin-left: auto; flex: none; padding: 1px 9px; border-radius: 999px; background: #14301f; border: 1px solid #2a9c68; font-weight: 600; }
+.score.earlier { background: transparent; border-style: dashed; color: #8b97a7; }
+.score-reasons { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.score-reasons li { display: flex; gap: 10px; }
+.score-reasons li > b { flex: none; width: 22px; height: 22px; border-radius: 6px; background: #1c2127; text-align: center; line-height: 22px; }
+.score-reasons li > div { min-width: 0; overflow-wrap: anywhere; }
+.score-trial { border-spacing: 0; font-size: 12px; }
+.score-trial th { text-align: left; font-weight: 500; color: #8b97a7; padding: 2px 14px 2px 0; }
+.score-trial td { padding: 2px 10px 2px 0; font-family: ui-monospace, monospace; }
+
+/* what others changed, above the workspace: each a difference to keep or put back */
+.changes-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid #1c2127; background: #17150d; font-size: 12px; max-height: 92px; overflow: auto; flex: none; }
+.changes-bar > span { color: #f5d27a; font-weight: 600; }
+.changes-one { border: 1px solid #3a4150; border-radius: 6px; padding: 2px 8px; background: #0e1217; color: #cdd6f4; cursor: pointer; }
+.changes-one.made { border-color: #2a9c68; }
+.changes-one.gone { border-color: #b4465a; text-decoration: line-through; }
+.changes-one:hover, .changes-one.active { background: #232a32; }
+.difference { display: flex; flex-direction: column; height: 100%; }
+.difference-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid #1c2127; background: #0e1217; font-size: 13px; flex: none; }
+.difference-said { flex: 1 0 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.difference-texts { flex: 1; min-height: 0; }
+.difference-none { padding: 24px; margin: 0; color: #a8b3c4; font-size: 13px; line-height: 1.7; }
+.ask-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-top: 1px solid hsl(var(--primary)); background: #0e1217; flex: none; }
+.ask-bar > input { flex: 1 1 160px; width: auto; }
+.ask-bar > span { flex: 0 0 100%; font-size: 12px; color: #89b4fa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* === COURSES === the list, the page that is read, and the lead */
+.course-list { flex: 0 0 250px; overflow: auto; border-right: 1px solid #1c2127; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.course-card { text-align: left; padding: 10px 12px; border: 1px solid #1c2127; border-radius: 10px; background: #0b0e14; color: inherit; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.course-card:hover { background: #11151a; }
+.course-card.active { border-color: hsl(var(--primary)); }
+.course-card span { color: #8b97a7; font-size: 12px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.course-page { flex: 1.4; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.course-text { flex: 1; min-height: 0; overflow: auto; padding: 20px 26px 40px; }
+.course-text > * { max-width: 760px; margin-left: auto; margin-right: auto; }
+.course-chat { border-left: 1px solid #1c2127; }
+.course-none { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #6b7686; text-align: center; padding: 30px; }
+.course-none p { max-width: 460px; margin: 0; overflow-wrap: anywhere; }
+.course-step { border: 1px solid #1c2127; border-radius: 12px; padding: 12px 16px; margin-top: 14px; background: #0e1217; }
+.course-step.done { border-color: #2a9c68; }
+.course-step.done .prose-page { opacity: .6; }
+.course-step > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.course-step label { display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; }
+
+/* a text of the tome's as a page */
+.prose-page { line-height: 1.65; overflow-wrap: anywhere; }
+.prose-page h1 { font-size: 26px; font-weight: 700; line-height: 1.25; margin: 6px 0 14px; }
+.prose-page h2 { font-size: 20px; font-weight: 650; margin: 26px 0 10px; }
+.prose-page h3 { font-size: 16px; font-weight: 650; margin: 20px 0 8px; }
+.prose-page p, .prose-page ul, .prose-page ol, .prose-page pre, .prose-page blockquote { margin: 0 0 12px; }
+.prose-page ul { list-style: disc; padding-left: 1.5rem; }
+.prose-page ol { list-style: decimal; padding-left: 1.5rem; }
+.prose-page code { font-family: ui-monospace, monospace; font-size: .9em; color: #a6e3a1; }
+.prose-page pre { background: #0b0e14; border: 1px solid #1c2127; border-radius: 8px; padding: 10px 12px; overflow: auto; }
+.prose-page pre code { color: inherit; }
+.prose-page blockquote { border-left: 3px solid #3a4150; padding-left: 12px; color: #a8b3c4; }
+.prose-page a, .prose-link { color: #89b4fa; text-decoration: underline; background: none; border: 0; padding: 0; cursor: pointer; font: inherit; }

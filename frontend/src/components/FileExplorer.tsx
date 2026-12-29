@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
+import Editor, { type OnMount } from "@monaco-editor/react";
 import {
   Folder,
   FolderOpen,
@@ -8,6 +8,7 @@ import {
   FilePlus,
   Save,
   RefreshCw,
+  Send,
   Plus,
   Pencil,
   Trash2,
@@ -17,6 +18,7 @@ import {
   getTree,
   readFile,
   writeFile,
+  createFile,
   makeDir,
   deletePath,
   renamePath,
@@ -24,6 +26,14 @@ import {
   type TreeNode,
 } from "../fileApi";
 import { onOpenFile } from "../editorBus";
+import { askAbout, type Selected } from "../askAbout";
+import { ALL_AGENTS, agentLabel } from "../agents";
+import { getDifference, settle, useChanges } from "../changesApi";
+import { sendMessage } from "../chatStore";
+import { DifferenceView } from "./DifferenceView";
+import { listen } from "../socket";
+import * as wb from "../workbenchStore";
+import { useWorkbench } from "../workbenchStore";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,15 +48,9 @@ import {
 } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
 
-// MAXIMUM Monaco workbench, ported from heaven_chat_v2's file-editor (shadcn Card/Button/Input/
-// ScrollArea + lucide icons) and EXTENDED with multiple-open-file TABS. The file backend is rewired
-// to PromptWorld's path-jailed /api/files (no docker-exec). Monaco is self-hosted (/monaco/vs).
-
-interface Tab {
-  path: string;
-  content: string;
-  dirty: boolean;
-}
+// The workbench: the workspace's tree, open files in tabs, and Monaco, over the server's /api/files. What others changed is
+// shown as a difference to keep or put back, and an agent can be asked about the lines selected: the page's own by the
+// editor's menu, any other by its command palette (F1).
 
 function basename(p: string): string {
   const parts = p.split("/");
@@ -58,21 +62,27 @@ function dirname(p: string): string {
   return i < 0 ? "" : p.slice(0, i);
 }
 
-export function FileExplorer() {
+const countFiles = (n: TreeNode): number => (n.type === "file" ? 1 : (n.children ?? []).reduce((sum, c) => sum + countFiles(c), 0));
+
+type CodeEditor = Parameters<OnMount>[0];
+
+/** `alias` is the agent whose window stands beside; `first` a file to open once this is shown. */
+export function FileExplorer({ alias, first = null, onFirst }: { alias: string; first?: string | null; onFirst?: () => void }) {
   const [tree, setTree] = useState<TreeNode[]>([]);
-  const [tabs, setTabs] = useState<Tab[]>([]);
-  const [activePath, setActivePath] = useState<string | null>(null);
+  const { tabs, active: activePath } = useWorkbench();
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [newName, setNewName] = useState("");
   const [newDir, setNewDir] = useState("");
-  const [theme, setTheme] = useState("vs-dark"); // heaven's editor Settings: Monaco theme
+  const [theme, setTheme] = useState("vs-dark");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
-
-  const tabsRef = useRef<Tab[]>([]);
-  const activeRef = useRef<string | null>(null);
-  tabsRef.current = tabs;
-  activeRef.current = activePath;
+  const changes = useChanges();
+  const [looking, setLooking] = useState<string | null>(null); // the difference shown in the editor's place
+  const difference = changes.find((c) => c.path === looking);
+  const [editor, setEditor] = useState<CodeEditor | null>(null);
+  const [asking, setAsking] = useState<{ of: string; about: Selected } | null>(null);
+  const [question, setQuestion] = useState("");
+  const field = useRef<HTMLInputElement>(null);
 
   const active = tabs.find((t) => t.path === activePath) ?? null;
 
@@ -89,14 +99,9 @@ export function FileExplorer() {
   }, []);
 
   const open = useCallback(async (path: string) => {
-    if (tabsRef.current.find((t) => t.path === path)) {
-      setActivePath(path);
-      return;
-    }
+    if (wb.getTab(path)) return wb.activate(path);
     try {
-      const f = await readFile(path);
-      setTabs((prev) => [...prev, { path, content: f.content, dirty: false }]);
-      setActivePath(path);
+      wb.opened(path, (await readFile(path)).content);
       setStatus(`opened ${path}`);
     } catch (e: any) {
       setStatus(`open error: ${e.message}`);
@@ -105,50 +110,55 @@ export function FileExplorer() {
 
   const closeTab = useCallback((path: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.path === path);
-      const next = prev.filter((t) => t.path !== path);
-      if (activeRef.current === path) {
-        const fb = next[idx] ?? next[idx - 1] ?? next[next.length - 1] ?? null;
-        setActivePath(fb ? fb.path : null);
-      }
-      return next;
-    });
+    if (wb.unsavedWithin(path).length && !window.confirm(`${path} has changes that are not saved. Close it without them?`)) return;
+    wb.closed(path);
   }, []);
 
   const onChange = useCallback((value: string | undefined) => {
-    const path = activeRef.current;
-    if (!path) return;
-    setTabs((prev) => prev.map((t) => (t.path === path ? { ...t, content: value ?? "", dirty: true } : t)));
+    const { active: path } = wb.getWorkbench();
+    if (path) wb.edited(path, value ?? "");
   }, []);
 
   const save = useCallback(async () => {
-    const path = activeRef.current;
-    if (!path) return;
-    const tab = tabsRef.current.find((t) => t.path === path);
+    const tab = wb.getTab(wb.getWorkbench().active);
     if (!tab) return;
+    const over = `${tab.path} was changed by someone else since you opened it. Write yours over it?`;
+    if (tab.outside && !window.confirm(over)) return;
     try {
-      const r = await writeFile(path, tab.content);
-      setTabs((prev) => prev.map((t) => (t.path === path ? { ...t, dirty: false } : t)));
-      setStatus(`saved ${path} (${r.bytes} bytes)`);
+      const r = await writeFile(tab.path, tab.content, tab.outside ? undefined : tab.saved).catch((e) => {
+        if (e.status !== 409) throw e;
+        wb.foundOnDisk(tab.path, null); // changed a moment ago, before the watch could say so
+        return window.confirm(over) ? writeFile(tab.path, tab.content) : null;
+      });
+      if (!r) return setStatus(`${tab.path} is not saved: someone else changed it`);
+      wb.wrote(tab.path, tab.content);
+      setStatus(`saved ${tab.path} (${r.bytes} bytes)`);
     } catch (e: any) {
       setStatus(`save error: ${e.message}`);
     }
   }, []);
 
-  const createFile = useCallback(async () => {
+  /** Makes an empty file and opens it; what stands there already is opened as it is. */
+  const makeFile = useCallback(
+    async (path: string) => {
+      const made = await createFile(path);
+      await refreshTree();
+      await open(path);
+      setStatus(made ? `created ${path}` : `${path} was there already`);
+    },
+    [refreshTree, open],
+  );
+
+  const createNamed = useCallback(async () => {
     const name = newName.trim();
     if (!name) return;
     try {
-      await writeFile(name, "");
+      await makeFile(name);
       setNewName("");
-      setStatus(`created ${name}`);
-      await refreshTree();
-      open(name);
     } catch (e: any) {
       setStatus(`create error: ${e.message}`);
     }
-  }, [newName, refreshTree, open]);
+  }, [newName, makeFile]);
 
   const createFolder = useCallback(async () => {
     const name = newDir.trim();
@@ -164,12 +174,15 @@ export function FileExplorer() {
   }, [newDir, refreshTree]);
 
   const remove = useCallback(
-    async (path: string, e?: React.MouseEvent) => {
+    async (node: TreeNode, e?: React.MouseEvent) => {
       e?.stopPropagation();
+      const { path } = node;
+      const what = node.type === "dir" ? `the folder ${path} and all that is in it (${countFiles(node)} files shown here)` : path;
+      const unsaved = wb.unsavedWithin(path).length ? " Changes that are not saved go with it." : "";
+      if (!window.confirm(`Delete ${what}?${unsaved} This cannot be undone.`)) return;
       try {
         await deletePath(path);
-        setTabs((prev) => prev.filter((t) => t.path !== path));
-        if (activeRef.current === path) setActivePath(null);
+        wb.closed(path);
         setStatus(`deleted ${path}`);
         await refreshTree();
       } catch (err: any) {
@@ -189,19 +202,17 @@ export function FileExplorer() {
       const rel = baseDir ? `${baseDir}/${name.trim()}` : name.trim();
       try {
         if (kind === "file") {
-          await writeFile(rel, "");
-          await refreshTree();
-          open(rel);
+          await makeFile(rel);
         } else {
           await makeDir(rel);
           await refreshTree();
+          setStatus(`created ${rel}`);
         }
-        setStatus(`created ${rel}`);
       } catch (e: any) {
         setStatus(`create error: ${e.message}`);
       }
     },
-    [refreshTree, open],
+    [refreshTree, makeFile],
   );
 
   const renameNode = useCallback(
@@ -212,9 +223,7 @@ export function FileExplorer() {
       const to = dir ? `${dir}/${next.trim()}` : next.trim();
       try {
         await renamePath(path, to);
-        // keep an open tab pointing at the renamed file
-        setTabs((prev) => prev.map((t) => (t.path === path ? { ...t, path: to } : t)));
-        if (activeRef.current === path) setActivePath(to);
+        wb.moved(path, to);
         setStatus(`renamed ${path} -> ${to}`);
         await refreshTree();
       } catch (e: any) {
@@ -233,45 +242,76 @@ export function FileExplorer() {
     });
 
   // external "open this file" requests (e.g. the profile editor's Edit-prompt button)
-  useEffect(() => onOpenFile((path) => open(path)), [open]);
+  useEffect(() => onOpenFile((path) => {
+    setLooking(null);
+    void open(path);
+  }), [open]);
+  useEffect(() => {
+    if (!first) return;
+    void open(first);
+    onFirst?.();
+  }, [first, onFirst, open]);
+
+  // the editor's own menu asks the agent beside it about the lines selected, its command palette any agent
+  useEffect(() => {
+    if (!editor) return;
+    const about = (of: string) => () => {
+      const model = editor.getModel();
+      const chosen = editor.getSelection();
+      const path = wb.getWorkbench().active;
+      if (!model || !chosen || !path) return;
+      const [from, to] = [chosen.startLineNumber, chosen.endLineNumber > chosen.startLineNumber && chosen.endColumn === 1 ? chosen.endLineNumber - 1 : chosen.endLineNumber];
+      const text = model.getValueInRange({ startLineNumber: from, startColumn: 1, endLineNumber: to, endColumn: model.getLineMaxColumn(to) });
+      setAsking({ of, about: { path, from, to, text, language: languageForPath(path) } });
+    };
+    const added = ALL_AGENTS.map((a) => editor.addAction({
+      id: `promptworld.ask.${a.alias}`,
+      label: `Ask ${agentLabel(a.alias)} about these lines`,
+      run: about(a.alias),
+      ...(a.alias === alias ? { contextMenuGroupId: "navigation", contextMenuOrder: 0 } : {}),
+    }));
+    return () => added.forEach((a) => a.dispose());
+  }, [editor, alias]);
+  useEffect(() => field.current?.focus(), [asking]);
+
+  const askIt = useCallback(() => {
+    if (!asking || !question.trim()) return;
+    void sendMessage(asking.of, askAbout(asking.about, question));
+    setStatus(`asked ${agentLabel(asking.of)}; the answer comes in its window`);
+    setAsking(null);
+    setQuestion("");
+  }, [asking, question]);
+
+  const keepAll = useCallback(async () => {
+    if (!window.confirm(`Keep all ${changes.length} changes as they are, without looking at each?`)) return;
+    let kept = 0;
+    for (const c of changes) {
+      try {
+        await settle(await getDifference(c.path), true);
+        kept++;
+      } catch {
+        /* another by now: it stays in the list */
+      }
+    }
+    setLooking(null);
+    setStatus(`kept ${kept} of ${changes.length} changes`);
+  }, [changes]);
 
   // initial tree + live /ws file_changed handling
   useEffect(() => {
     refreshTree();
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws`);
-    ws.onmessage = (e) => {
-      let obj: any;
-      try {
-        obj = JSON.parse(e.data);
-      } catch {
-        return;
-      }
+    return listen((obj) => {
       if (obj?.type !== "file_changed") return;
-      // Fetch the fresh tree, update it, AND use it to decide whether to reload an open tab.
-      // Reloading only when the path STILL EXISTS avoids a readFile() on a just-DELETED file
-      // (delete broadcasts file_changed for the now-gone path) — which would 404 in the console.
+      // the tree first, and then the open file it names, if that is still there: one that was deleted cannot be read
       getTree()
-        .then((t) => {
+        .then(async (t) => {
           setTree(t.tree);
-          const present = new Set<string>();
-          const collect = (ns: TreeNode[]) =>
-            ns.forEach((n) => (n.type === "file" ? present.add(n.path) : n.children && collect(n.children)));
-          collect(t.tree);
-          if (obj.path && present.has(obj.path)) {
-            const tab = tabsRef.current.find((tt) => tt.path === obj.path);
-            if (tab && !tab.dirty) {
-              readFile(obj.path)
-                .then((f) =>
-                  setTabs((prev) => prev.map((tt) => (tt.path === obj.path ? { ...tt, content: f.content } : tt))),
-                )
-                .catch(() => {});
-            }
-          }
+          const changed: string[] = obj.paths ?? [obj.path]; // the watch names several at once, a route one
+          const there = (path: string, nodes: TreeNode[]): boolean => nodes.some((n) => n.path === path || there(path, n.children ?? []));
+          for (const path of changed) if (wb.getTab(path) && there(path, t.tree)) wb.foundOnDisk(path, (await readFile(path)).content);
         })
         .catch(() => {});
-    };
-    return () => ws.close();
+    });
   }, [refreshTree]);
 
   // recursive tree
@@ -297,7 +337,7 @@ export function FileExplorer() {
                   <button
                     className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-destructive/20"
                     title="Delete folder"
-                    onClick={(e) => remove(n.path, e)}
+                    onClick={(e) => remove(n, e)}
                   >
                     <Trash2 className="h-3 w-3 text-muted-foreground" />
                   </button>
@@ -314,7 +354,7 @@ export function FileExplorer() {
                 <ContextMenuItem onSelect={() => renameNode(n.path)}>
                   <Pencil /> Rename
                 </ContextMenuItem>
-                <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => remove(n.path)}>
+                <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => remove(n)}>
                   <Trash2 /> Delete
                 </ContextMenuItem>
               </ContextMenuContent>
@@ -332,7 +372,10 @@ export function FileExplorer() {
                 activePath === n.path && "bg-accent",
               )}
               style={{ paddingLeft: depth * 12 + 4 }}
-              onClick={() => open(n.path)}
+              onClick={() => {
+                setLooking(null);
+                void open(n.path);
+              }}
               title={n.path}
             >
               <FileText className="h-4 w-4 mr-1.5 shrink-0 text-sky-400" />
@@ -340,7 +383,7 @@ export function FileExplorer() {
               <button
                 className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-destructive/20"
                 title="Delete file"
-                onClick={(e) => remove(n.path, e)}
+                onClick={(e) => remove(n, e)}
               >
                 <Trash2 className="h-3 w-3 text-muted-foreground" />
               </button>
@@ -357,7 +400,7 @@ export function FileExplorer() {
             <ContextMenuItem onSelect={() => renameNode(n.path)}>
               <Pencil /> Rename
             </ContextMenuItem>
-            <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => remove(n.path)}>
+            <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => remove(n)}>
               <Trash2 /> Delete
             </ContextMenuItem>
           </ContextMenuContent>
@@ -371,7 +414,6 @@ export function FileExplorer() {
         <div className="flex items-center justify-between">
           <CardTitle className="text-sm font-medium">Workspace</CardTitle>
           <div className="flex items-center gap-2">
-            {/* heaven editor Settings: Monaco theme select */}
             <Select value={theme} onValueChange={setTheme}>
               <SelectTrigger className="h-8 w-[150px] text-xs" title="Editor theme">
                 <SelectValue />
@@ -384,7 +426,7 @@ export function FileExplorer() {
               </SelectContent>
             </Select>
             {active && (
-              <Button variant="outline" size="sm" onClick={save} disabled={!active.dirty}>
+              <Button variant="outline" size="sm" onClick={save} disabled={!wb.isDirty(active)}>
                 <Save className="mr-1 h-4 w-4" />
                 Save
               </Button>
@@ -395,6 +437,17 @@ export function FileExplorer() {
           </div>
         </div>
       </CardHeader>
+      {changes.length > 0 && (
+        <div className="changes-bar">
+          <span>Changed by others</span>
+          {changes.map((c) => (
+            <button key={c.path} className={cn("changes-one", c.kind, c.path === looking && "active")} title={`${c.path}: ${c.kind}. See the difference`} onClick={() => setLooking(c.path)}>
+              {c.path.split("/").slice(-2).join("/")}
+            </button>
+          ))}
+          {changes.length > 1 && <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={keepAll}>Keep all {changes.length}</Button>}
+        </div>
+      )}
       <CardContent className="flex flex-1 overflow-hidden p-0">
         {/* TREE SIDEBAR */}
         <div className="flex w-60 flex-none flex-col overflow-hidden border-r">
@@ -403,11 +456,11 @@ export function FileExplorer() {
               <Input
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && createFile()}
+                onKeyDown={(e) => e.key === "Enter" && createNamed()}
                 placeholder="new/file.py"
                 className="h-8 text-xs"
               />
-              <Button variant="outline" size="sm" className="h-8" onClick={createFile} disabled={!newName.trim()} title="New file">
+              <Button variant="outline" size="sm" className="h-8" onClick={createNamed} disabled={!newName.trim()} title="New file">
                 <Plus className="h-3 w-3" />
               </Button>
             </div>
@@ -438,7 +491,7 @@ export function FileExplorer() {
         {/* EDITOR AREA */}
         <div className="flex flex-1 flex-col overflow-hidden">
           {/* OPEN-FILE TABS */}
-          <div className="flex items-stretch overflow-x-auto border-b bg-background">
+          <div className="flex flex-none items-stretch overflow-x-auto border-b bg-background">
             {tabs.length === 0 && (
               <span className="px-3 py-2 text-xs text-muted-foreground">No file open — pick one from the tree</span>
             )}
@@ -446,7 +499,10 @@ export function FileExplorer() {
               <div
                 key={t.path}
                 role="tab"
-                onClick={() => setActivePath(t.path)}
+                onClick={() => {
+                  setLooking(null);
+                  wb.activate(t.path);
+                }}
                 title={t.path}
                 className={cn(
                   "editor-tab flex max-w-[220px] cursor-pointer items-center gap-2 border-r px-3 py-2 text-sm",
@@ -461,23 +517,27 @@ export function FileExplorer() {
                   onClick={(e) => closeTab(t.path, e)}
                   title="Close"
                 >
-                  {t.dirty ? <span className="text-amber-400">●</span> : <X className="h-3 w-3" />}
+                  {wb.isDirty(t) ? <span className="text-amber-400">●</span> : <X className="h-3 w-3" />}
                 </span>
               </div>
             ))}
           </div>
 
           {/* MONACO */}
-          <div className="relative flex-1">
-            {active ? (
+          <div className="relative min-h-0 flex-1">
+            {difference ? (
+              <DifferenceView key={difference.path} change={difference} theme={theme} onClose={() => setLooking(null)} onSaid={setStatus} />
+            ) : active ? (
               <Editor
                 theme={theme}
                 path={active.path}
                 language={languageForPath(active.path)}
                 value={active.content}
                 onChange={onChange}
-                onMount={(editor, monaco) => {
-                  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => save());
+                onMount={(mounted, monaco) => {
+                  mounted.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => save());
+                  mounted.onDidDispose(() => setEditor(null));
+                  setEditor(mounted);
                 }}
                 options={{ fontSize: 13, minimap: { enabled: true }, wordWrap: "on", automaticLayout: true }}
               />
@@ -488,9 +548,28 @@ export function FileExplorer() {
               </div>
             )}
           </div>
-          <div className="flex-none border-t px-3 py-1 font-mono text-xs text-muted-foreground">
+          {asking && (
+            <div className="ask-bar">
+              <span>{agentLabel(asking.of)} · {basename(asking.about.path)} {asking.about.from === asking.about.to ? `line ${asking.about.from}` : `lines ${asking.about.from}–${asking.about.to}`}</span>
+              <Input
+                ref={field}
+                value={question}
+                placeholder="What do you want to know, or have done?"
+                onChange={(e) => setQuestion(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") askIt();
+                  if (e.key === "Escape") setAsking(null);
+                }}
+                className="h-8 text-xs"
+              />
+              <Button size="sm" className="h-8" onClick={askIt} disabled={!question.trim()}><Send className="mr-1 h-3 w-3" />Ask</Button>
+              <Button size="sm" variant="ghost" className="h-8" onClick={() => setAsking(null)} title="Not now"><X className="h-3 w-3" /></Button>
+            </div>
+          )}
+          <div className="flex-none truncate border-t px-3 py-1 font-mono text-xs text-muted-foreground">
             {active ? active.path : ""}
-            {active?.dirty ? "  ●" : ""}
+            {active && wb.isDirty(active) ? "  ●" : ""}
+            {active?.outside ? "   changed by someone else meanwhile" : ""}
             {status ? `   ${status}` : ""}
           </div>
         </div>

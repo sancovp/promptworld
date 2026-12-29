@@ -1,52 +1,56 @@
 /**
- * agents — the canonical roster of the 8 PromptWorld agents (CEO + 7 PromptGym specialists).
- * Single source of truth for aliases + display labels + default accent colors, shared by the
- * gallery seed (App), the Specialist selector, and the Group multi-select.
+ * agents — who is on this instance's roster, the lead first: names, colours, and where each one's prompt stands. The
+ * server reads it from `promptgym/agent_personas.json` (GET /api/agents); `loadRoster` is awaited before the page is drawn
+ * (main.tsx), so every reader finds the lists filled.
  */
 export interface AgentDef {
   alias: string;
-  label: string;
-  color: string; // default accent (group windows can override per-template)
+  lead: boolean;
+  label: string; // shown until the agent's profile has loaded
+  color: string; // a Group window may be given another
+  auto_research: boolean; // whether the Gym may research this craft by itself
+  prompt: string; // the file its prompt is, from the instance's folder
+  panels: string[]; // what may stand beside its window: names of the library's, or of the instance's own
 }
 
-export const CEO: AgentDef = { alias: "ceo", label: "CEO", color: "#1d4ed8" };
+/** The lead's alias, its name in every route. */
+export const LEAD = "ceo";
 
-// the 7 PromptGym component types (the scoped-AIOS specialists). `label` is only a generic FALLBACK
-// shown before the profile loads — the real DISPLAY NAME comes from the hot-reloading persona config
-// (promptgym/agent_personas.json) via the profile API (useAgentProfile), so names are NOT hardcoded
-// here. The profile editor (#45) lets a user override name+avatar; Isaac re-skins the theme by editing
-// the JSON config + each persona's promptgym/<type>/CLAUDE.md.
-export const SPECIALISTS: AgentDef[] = [
-  { alias: "skill", label: "Skill", color: "#2a9c68" },
-  { alias: "mcp", label: "MCP", color: "#a855f7" },
-  { alias: "harness", label: "Harness", color: "#f59e0b" },
-  { alias: "operating_system", label: "Operating System", color: "#ef4444" },
-  { alias: "prompt", label: "Prompt", color: "#06b6d4" },
-  { alias: "team", label: "Team", color: "#ec4899" },
-  { alias: "cave_team", label: "Cave Team", color: "#e3b341" },
-  { alias: "workflow", label: "Workflow", color: "#84cc16" },
-];
+export const ALL_AGENTS: AgentDef[] = [];
+export const SPECIALISTS: AgentDef[] = [];
 
-export const ALL_AGENTS: AgentDef[] = [CEO, ...SPECIALISTS];
+const byAlias = new Map<string, AgentDef>();
 
-const BY_ALIAS = new Map(ALL_AGENTS.map((a) => [a.alias, a]));
+export function setRoster(agents: AgentDef[]): void {
+  ALL_AGENTS.splice(0, ALL_AGENTS.length, ...agents);
+  SPECIALISTS.splice(0, SPECIALISTS.length, ...agents.filter((a) => !a.lead));
+  byAlias.clear();
+  for (const a of agents) byAlias.set(a.alias, a);
+}
+
+export async function loadRoster(): Promise<void> {
+  const r = await fetch("/api/agents");
+  if (!r.ok) throw new Error(`the server gave no roster (${r.status})`);
+  setRoster((await r.json()).agents ?? []);
+}
 
 export function agentLabel(alias: string): string {
-  return BY_ALIAS.get(alias)?.label ?? alias;
+  return byAlias.get(alias)?.label ?? alias;
 }
 
 export function agentColor(alias: string): string {
-  return BY_ALIAS.get(alias)?.color ?? "#232a32";
+  return byAlias.get(alias)?.color ?? "#232a32";
 }
 
-/**
- * agentPromptPath — the agent's editable PROMPT file, RELATIVE to the workspace root (V2 (c):
- * the prompt IS a CLAUDE.md edited directly in the Monaco workbench, not a prompt-block system).
- * The CEO's prompt is its persona append (agents/engineer-ceo.md); each gym specialist's prompt is
- * its scoped-AIOS CLAUDE.md (promptgym/<type>/CLAUDE.md). The profile editor's "Edit prompt" button
- * opens this path in the workbench (see editorBus). Workspace root = the CEO cwd = the instance dir.
- */
+export function autoResearches(alias: string): boolean {
+  return byAlias.get(alias)?.auto_research ?? true;
+}
+
+export function agentPanels(alias: string): string[] {
+  return byAlias.get(alias)?.panels ?? [];
+}
+
+/** The file an agent's prompt is; the workbench opens it (editorBus). */
 export function agentPromptPath(alias: string): string {
-  if (alias === "ceo") return "agents/engineer-ceo.md";
-  return `promptgym/${alias}/CLAUDE.md`;
+  return byAlias.get(alias)?.prompt ?? `promptgym/${alias}/CLAUDE.md`;
 }

@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { reduceEvent, reduceEvents, emptyAssistant, normalizeToolResult, routeByAlias } from "./eventMapping";
 
-// A realistic tool-using CEO turn over /ws (the shape the server broadcasts).
+// A tool-using turn of the lead over /ws (the shape the server broadcasts).
 const TURN = [
   { type: "system", subtype: "init" },
   { type: "assistant", message: { content: [{ type: "thinking", thinking: "let me run it" }] } },
@@ -63,6 +63,12 @@ describe("eventMapping", () => {
     acc = reduceEvent(acc, { type: "result", subtype: "success", result: "x" });
     expect(acc.done).toBe(true);
     expect(acc.parts.length).toBe(0);
+  });
+
+  it("shows why a turn failed, and says an answer once", () => {
+    const failed = reduceEvents([{ type: "result", subtype: "error", is_error: true, result: "[the turn failed: no network]" }]);
+    expect(failed).toEqual({ done: true, parts: [{ type: "text", text: "[the turn failed: no network]" }] });
+    expect(reduceEvents(TURN).parts.filter((p) => p.type === "text").length).toBe(1);
   });
 
   it("normalizeToolResult joins text blocks / passes strings", () => {

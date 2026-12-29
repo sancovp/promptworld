@@ -1,44 +1,51 @@
-"""PromptWorldHTTPServer — CAVEHTTPServer with PromptWorld v1 routes.
-
-Forked from twi-healthworld's HealthworldHTTPServer (the proven-bootable CAVEHTTPServer
-extension — CAVE is mid-refactor, so we extend the working subclass, not raw
-CAVEHTTPServer). The health/jobworld domain routes are DROPPED (departments, company,
-tasks, SOPs, health-import, department-status — v1 has none of that, and those routes
-referenced jobworld-only attributes anyway).
-
-What's kept:
-  - the dashboard at `/` (serves index.html, the chat panel)
-  - a CEO-chat endpoint that drives self.cave.main_agent (the injected ClaudePMainAgent)
-    via send_keys/capture_pane — the SAME surface healthworld used for its tmux agent.
-  - CORS + the WebSocket keep-alive.
-
-Inherited from CAVEHTTPServer (the base): /health, /exec, /output, /input, /state, etc.
+"""PromptWorldHTTPServer — the web server of an instance, over CAVE's own (`CAVEHTTPServer`), whose routes stand beside
+these: the page, the chats and their conversations, the file workbench, the terminal, the profiles, the groups' layouts,
+the schedules and the Gym. Each family of routes is one method; what it stores is a module of its own beside this one.
 """
+import asyncio
+import codecs
+import fcntl
+import json
 import logging
 import os
+import pty
+import signal
+import struct
+import subprocess
+import termios
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import Body, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.cors import CORSMiddleware
 
 from cave.server.cave_http_server import CAVEHTTPServer
 
+import settings
+from promptgym import LEAD, WORKER
+
+from .access import AsksTheKey, must_have_a_key
 from .promptworld_agent import PromptWorldAgent
+from .team_runs import Busy
+from .watch import Watch
+from .changes import Changes, InTheWay, Moved
+from . import courses
 from . import file_api
 from . import group_templates
 from . import gym_specs
 from . import agent_profiles
+from . import panels
 from . import promptworld_automations
+from . import tome
+from .scores import AtWork, NoJudge, NoReading
 
 logger = logging.getLogger(__name__)
 
-# The research instruction the assigned specialist receives on each gym-research turn (the spec's
-# title + body are appended). It directs the agent to EMPIRICALLY test the spec via a review subagent,
-# determine what is proven or not, and return a markdown research paper.
+DIST = settings.ROOT / "frontend" / "dist"   # the built page: the program's, whatever instance it serves
+
+# What a wizard is asked on a research turn; the spec's title and body follow it.
 GYM_RESEARCH_COR = (
     "You are running a GYM RESEARCH turn on a spec. The spec describes something the user wants to "
     "exist, or to know why it can't yet. Your job:\n"
@@ -51,20 +58,35 @@ GYM_RESEARCH_COR = (
 )
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def _wait_for(shell: subprocess.Popen) -> None:
+    try:
+        shell.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        shell.kill()
+        shell.wait()
+
+
+NOT_BY_ITSELF = "this craft is not researched by itself: a team is run by whoever researches it"
+
+
 class PromptWorldHTTPServer(CAVEHTTPServer):
-    """PromptWorld v1 CAVE server — engineer-CEO chat over claude -p."""
+    """The server of one instance."""
 
-    def __init__(self, cave: PromptWorldAgent, port: int = 3858, host: str = "0.0.0.0"):
+    def __init__(self, cave: PromptWorldAgent, port: int = 3858, host: Optional[str] = None, key: Optional[str] = None):
+        """`host` is this machine alone when not given; one that other machines reach needs `key` (`access.py`)."""
+        tome.name_it()
         super().__init__(cave=cave, port=port, host=host)
-        self.pw = cave  # typed reference
-
-        # CORS for dashboard
-        self.app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+        refusal = must_have_a_key(self.host, key)
+        if refusal:
+            raise ValueError(refusal)
+        self.pw = cave
+        if key:
+            self.app.add_middleware(AsksTheKey, key=key)
 
         self._register_promptworld_routes()
         self._register_file_routes()
@@ -73,67 +95,98 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
         self._register_agent_profile_routes()
         self._register_automation_routes()
         self._register_conversation_routes()
+        self._register_team_run_routes()
+        self._register_panel_routes()
+        self._register_course_routes()
+        self._register_score_routes()
         self._register_cave_teams_bridge()
         self._register_websocket()
+        self.watch = Watch(self._workspace_root, cave.broadcast, lambda: bool(cave._ws_clients), settings.data_dir(), self.changes)
+        self.app.on_event("startup")(self.watch.start)
+        self.app.on_event("shutdown")(self.watch.stop)
         self._register_terminal_ws()
         self._mount_frontend()
 
-        # Point cave-teams (spawned by the Cave Teamwizard) at THIS server's bridge, so a spawned
-        # team streams INTO this gallery's Cave Teamwizard window. The gym agent's `spawn_team`
-        # subprocess inherits this env. setdefault → an explicit user override still wins.
-        os.environ.setdefault("CAVE_TEAMS_GALLERY", f"http://127.0.0.1:{port}/api/cave-teams")
+        # What a schedule and a team's events reach this server by, from this process and from the agents' own: they
+        # take it from the environment, so nothing stored holds an address or a key.
+        here = f"http://127.0.0.1:{port}"
+        os.environ["PROMPTWORLD_URL"] = here
+        os.environ["CAVE_TEAMS_GALLERY_URL"] = f"{here}/api/cave-teams/emit" + (f"?key={key}" if key else "")
 
     def _register_cave_teams_bridge(self):
-        """POST /api/cave-teams/emit — a spawned cave-team's events → the Cave Teamwizard window.
-
-        cave-teams' HttpFrontendListener POSTs each TeamEvent here ($CAVE_TEAMS_GALLERY/emit); we
-        translate it to claude-stream events (cave_teams_bridge.map_event) and broadcast on /ws to
-        alias `cave_team`, so the team unfolds live in PromptWorld's one gallery. Fire-and-forget.
-        """
+        """What a team started with cave-teams does, shown in the Cave Teamwizard's window: cave-teams posts each event
+        to `$CAVE_TEAMS_GALLERY_URL`, `cave_teams_bridge.map_event` says it as that window shows it."""
         from . import cave_teams_bridge as ctb
 
         @self.app.post("/api/cave-teams/emit")
         async def cave_teams_emit(ev: Dict[str, Any] = Body(...)):
-            try:
-                for alias, cev in ctb.map_event(ev):
-                    self.pw.broadcast_event(alias, cev)
-            except Exception:
-                pass
+            for alias, shown in ctb.map_event(ev):
+                self.pw.broadcast_event(alias, shown)
             return {"ok": True}
 
+    def _register_team_run_routes(self):
+        """A team of the wizards that the lead runs, each member in a session of its own (`team_runs.py`)."""
+        runs = self.pw.runs
+
+        def known(run_id: str) -> Dict[str, Any]:
+            run = runs.get(run_id)
+            if run is None:
+                raise HTTPException(status_code=404, detail=f"no team run {run_id!r}")
+            return run
+
+        @self.app.get("/api/team-runs")
+        def team_runs_list():
+            return {"runs": runs.list()}
+
+        @self.app.post("/api/team-runs")
+        def team_runs_start(data: Dict[str, Any]):
+            members = data.get("members")
+            if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+                raise HTTPException(status_code=400, detail="'members' is a list of crafts")
+            try:
+                return runs.start(str(data.get("task") or ""), members, int(data.get("max_steps") or 30))
+            except Busy as err:
+                raise HTTPException(status_code=409, detail=str(err)) from None
+            except (ValueError, TypeError) as err:
+                raise HTTPException(status_code=400, detail=str(err)) from None
+
+        @self.app.get("/api/team-runs/{run_id}")
+        def team_runs_get(run_id: str):
+            return known(run_id)
+
+        @self.app.post("/api/team-runs/{run_id}/stop")
+        def team_runs_stop(run_id: str):
+            known(run_id)
+            if not runs.stop(run_id):
+                raise HTTPException(status_code=409, detail="this run is not at work")
+            return {"stopping": run_id}
+
+        @self.app.post("/api/team-runs/{run_id}/say")
+        def team_runs_say(run_id: str, data: Dict[str, Any]):
+            known(run_id)
+            if not runs.say(run_id, str(data.get("message") or "")):
+                raise HTTPException(status_code=409, detail="nothing was said, or this run is not at work")
+            return {"said": run_id}
+
     def _agent_for_alias(self, alias: str):
-        """Resolve the ClaudePMainAgent backing a chat alias, for its registry (conversations) + cwd
-        (transcript). 'ceo' -> the injected main_agent; a gym component type -> the scoped gym agent
-        (built+cached on demand). Returns None for an unknown alias."""
-        pw = self.pw
-        if alias == "ceo":
-            return pw.main_agent
-        try:
-            if alias in pw.gym.types():
-                return pw.gym.agent(alias)
-        except Exception:
-            return None
-        return None
+        """The agent a name stands for; a name that stands for none is answered 404."""
+        if alias == LEAD:
+            return self.pw.main_agent
+        if alias not in self.pw.gym.types():
+            raise HTTPException(status_code=404, detail=f"unknown agent alias: {alias}")
+        return self.pw.gym.agent(alias)
 
     def _register_conversation_routes(self):
-        """Per-agent MULTI-conversation management (V2 convos-first). Each alias owns a list of
-        conversations + an active pointer; the active one is what /api/chat + /api/gym roll forward.
-        These routes let the UI browse past conversations, start a New one, resume an old one, and
-        load a conversation's transcript. The rolling-default chat behavior is unchanged."""
-        pw = self.pw  # noqa: F841 (kept for parity/readability)
+        """The conversations a person has had with each agent. One of them is active, and the next turn goes on in it."""
 
         @self.app.get("/api/conversations/{alias}")
         def conversations_list(alias: str):
             ag = self._agent_for_alias(alias)
-            if ag is None:
-                raise HTTPException(status_code=404, detail=f"unknown agent alias: {alias}")
             return {"alias": alias, "conversations": ag.registry.list_conversations(alias)}
 
         @self.app.post("/api/conversations/{alias}/new")
         def conversations_new(alias: str):
             ag = self._agent_for_alias(alias)
-            if ag is None:
-                raise HTTPException(status_code=404, detail=f"unknown agent alias: {alias}")
             conv = ag.registry.new_conversation(alias)
             return {"alias": alias, "conversation": {**conv, "active": True}}
 
@@ -143,8 +196,6 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
             if not handle:
                 raise HTTPException(status_code=400, detail="'session_id' (or 'id') is required")
             ag = self._agent_for_alias(alias)
-            if ag is None:
-                raise HTTPException(status_code=404, detail=f"unknown agent alias: {alias}")
             conv = ag.registry.set_active(alias, handle)
             if conv is None:
                 raise HTTPException(status_code=404, detail=f"no conversation {handle!r} for {alias}")
@@ -153,19 +204,21 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
         @self.app.get("/api/conversations/{alias}/{session_id}")
         def conversations_transcript(alias: str, session_id: str):
             ag = self._agent_for_alias(alias)
-            if ag is None:
-                raise HTTPException(status_code=404, detail=f"unknown agent alias: {alias}")
             return {"alias": alias, "session_id": session_id, "messages": ag.get_transcript(session_id)}
 
     def _register_file_routes(self):
-        """Workspace file API for the Monaco explorer — every op PATH-JAILED to the
-        workspace root (file_api.jail_resolve). PROMPTWORLD_WORKSPACE > ceo agent cwd >
-        instance dir. A successful write broadcasts {"type":"file_changed","path"} on /ws.
-        """
+        """The workbench's files: `file_api` keeps every path inside the workspace, and every open page is told of a
+        change with `{"type": "file_changed", "path": ...}`."""
         pw = self.pw
-        root = file_api.resolve_workspace_root(pw)
-        self._workspace_root = root
-        logger.info("PromptWorld workspace root (file API jail): %s", root)
+        self._workspace_root = file_api.resolve_workspace_root(pw.promptworld_dir)
+        self.changes = Changes(self._workspace_root, lambda path: path.endswith(f"/.claude/agents/{WORKER}"))
+
+        def changed_here(path: str, *more: str):
+            """A person did this at the page: it waits for nobody, and every open page is told."""
+            for each in (path, *more):
+                self.changes.done_by_a_person(each)
+            pw.broadcast({"type": "file_changed", "path": path})
+            pw.broadcast({"type": "changes"})
 
         @self.app.get("/api/files/tree")
         def files_tree():
@@ -189,13 +242,16 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
             if not path:
                 raise HTTPException(status_code=400, detail="'path' is required")
             try:
-                result = file_api.write_file(self._workspace_root, path, content)
+                result = file_api.write_file(self._workspace_root, path, content, new=data.get("new") is True, was=data.get("was"))
             except file_api.PathJailError as e:
                 raise HTTPException(status_code=403, detail=str(e))
+            except FileExistsError:
+                raise HTTPException(status_code=409, detail=f"{path} is there already")
+            except file_api.Changed:
+                raise HTTPException(status_code=409, detail=f"{path} was changed by someone else since it was read")
             except (OSError, ValueError) as e:
                 raise HTTPException(status_code=400, detail=str(e))
-            # notify all /ws clients so the explorer (and any UI) refreshes
-            pw.broadcast({"type": "file_changed", "path": result["path"]})
+            changed_here(result["path"])
             return result
 
         @self.app.post("/api/files/mkdir")
@@ -209,7 +265,7 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                 raise HTTPException(status_code=403, detail=str(e))
             except OSError as e:
                 raise HTTPException(status_code=400, detail=str(e))
-            pw.broadcast({"type": "file_changed", "path": result["path"]})
+            changed_here(result["path"])
             return result
 
         @self.app.post("/api/files/rename")
@@ -228,7 +284,7 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                 raise HTTPException(status_code=409, detail=f"already exists: {dst}")
             except OSError as e:
                 raise HTTPException(status_code=400, detail=str(e))
-            pw.broadcast({"type": "file_changed", "path": result["to"]})
+            changed_here(result["to"], result["from"])
             return result
 
         @self.app.delete("/api/files/delete")
@@ -241,14 +297,133 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                 raise HTTPException(status_code=404, detail=f"not found: {path}")
             except OSError as e:
                 raise HTTPException(status_code=400, detail=str(e))
-            pw.broadcast({"type": "file_changed", "path": result["path"]})
+            changed_here(result["path"])
             return result
 
+        @self.app.get("/api/changes")
+        def changes_list():
+            return {"changes": self.changes.list()}
+
+        @self.app.get("/api/changes/one")
+        def changes_one(path: str = Query(...)):
+            held = self.changes.one(path)
+            if held is None:
+                raise HTTPException(status_code=404, detail=f"nothing waits at {path}")
+            return held
+
+        @self.app.post("/api/changes/settle")
+        def changes_settle(data: Dict[str, Any]):
+            """Keeps what another changed, or puts it back; refused when it is no longer as it was shown."""
+            path = data.get("path")
+            if not isinstance(path, str) or not isinstance(data.get("keep"), bool) or not isinstance(data.get("stands"), str):
+                raise HTTPException(status_code=400, detail="'path', 'keep' and 'stands', as the difference was shown, are required")
+            try:
+                if not self.changes.settle(path, data["keep"], data["stands"]):
+                    raise HTTPException(status_code=404, detail=f"nothing waits at {path}")
+            except Moved:
+                raise HTTPException(status_code=409, detail=f"{path} was changed again since it was shown: look at it anew") from None
+            except InTheWay as why:
+                raise HTTPException(status_code=409, detail=str(why)) from None
+            except (OSError, file_api.PathJailError) as err:
+                raise HTTPException(status_code=400, detail=str(err)) from None
+            changed_here(path)
+            return {"path": path, "kept": data["keep"]}
+
+    def _register_panel_routes(self):
+        """What stands beside an agent's window (`panels.py`): what its folder holds, its tool servers asked, and the
+        instance's own pages, each answered with the rule that shuts it off."""
+        def folder(alias: str) -> Path:
+            """An agent's folder; the lead's is the instance."""
+            self._agent_for_alias(alias)
+            return Path(self.pw.promptworld_dir) if alias == LEAD else self.pw.gym.agent_dir(alias)
+
+        @self.app.get("/api/panels/{alias}")
+        def panels_of(alias: str):
+            at, root = folder(alias), self._workspace_root
+            return {"alias": alias, "skills": panels.skills(at, root), "team": panels.team(at, root), "tools": panels.servers(at, root)}
+
+        @self.app.post("/api/panels/{alias}/tools")
+        async def panels_tools(alias: str, data: Dict[str, Any]):
+            """Starts one of the agent's tool servers and gives its tools, or calls the one named."""
+            try:
+                entry = panels.server_as_shown(folder(alias), self._workspace_root, data.get("file"), data.get("name"), data.get("stands"))
+            except panels.Changed as why:
+                raise HTTPException(status_code=409, detail=str(why)) from None
+            if entry is None:
+                raise HTTPException(status_code=404, detail="this agent's folder names no such tool server")
+            if not isinstance(data.get("arguments") or {}, dict):
+                raise HTTPException(status_code=400, detail="'arguments' is a table")
+            try:
+                return {"answer": await panels.ask_server(data["name"], entry, data.get("tool"), data.get("arguments"))}
+            except ValueError as err:
+                raise HTTPException(status_code=502, detail=str(err)) from None
+
+        @self.app.get("/panels/{name}")
+        def panels_own(name: str):
+            found = panels.own(name)
+            if found is None:
+                raise HTTPException(status_code=404, detail=f"there is no panel {name!r}: it is panels/{name}.js of the instance")
+            page, rule = found
+            return HTMLResponse(page, headers={"Content-Security-Policy": rule, "Cache-Control": "no-store"})
+
+    def _register_score_routes(self):
+        """What a craft's judge gave the things the craft made, and the judge's own trial (`scores.py`). Nothing is read by itself:
+        each number and each trial is asked for here."""
+        scores = self.pw.scores
+
+        def craft(alias: str) -> str:
+            if alias not in self.pw.gym.types():
+                raise HTTPException(status_code=404, detail=f"there is no craft {alias!r} here")
+            return alias
+
+        @self.app.get("/api/scores/{alias}")
+        def scores_of(alias: str):
+            return scores.view(craft(alias))
+
+        @self.app.post("/api/scores/{alias}")
+        def scores_ask(alias: str, data: Dict[str, Any]):
+            try:
+                return scores.score(craft(alias), str(data.get("path") or ""))
+            except KeyError:
+                raise HTTPException(status_code=404, detail="this craft made nothing of that name that its judge can read") from None
+            except NoJudge as why:
+                raise HTTPException(status_code=409, detail=str(why)) from None
+            except NoReading as why:
+                raise HTTPException(status_code=502, detail=str(why)) from None
+            except ValueError as why:
+                raise HTTPException(status_code=400, detail=str(why)) from None
+
+        @self.app.post("/api/scores/{alias}/trial")
+        def scores_trial(alias: str):
+            try:
+                return {"turns": scores.try_judge(craft(alias))}
+            except (AtWork, NoJudge) as why:
+                raise HTTPException(status_code=409, detail=str(why)) from None
+            except ValueError as why:
+                raise HTTPException(status_code=400, detail=str(why)) from None
+
+    def _register_course_routes(self):
+        """The tome's frameworks that a person can read and follow (`courses.py`)."""
+
+        @self.app.get("/api/courses")
+        def courses_list():
+            try:
+                return {"courses": courses.list_courses()}
+            except tome.NoTome as why:
+                return {"courses": [], "none": str(why)}
+
+        @self.app.get("/api/courses/{name}")
+        def courses_one(name: str):
+            try:
+                found = courses.course(name)
+            except tome.NoTome as why:
+                raise HTTPException(status_code=404, detail=str(why)) from None
+            if found is None:
+                raise HTTPException(status_code=404, detail=f"the tome holds no course {name!r}")
+            return found
+
     def _register_group_template_routes(self):
-        """GROUP-page named templates (order/color/label of a side-by-side agent set),
-        persisted server-side as JSON via group_templates (writable: $PROMPTWORLD_DATA or
-        ~/.promptworld). This is the MAXIMUM persistence option (survives restart), vs the
-        localStorage minimum."""
+        """The Group page's saved layouts: which agents stand side by side, in which order, colour and name."""
 
         @self.app.get("/api/group-templates")
         def group_templates_list():
@@ -272,11 +447,8 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
             return {"deleted": ok, "name": name}
 
     def _register_gym_routes(self):
-        """GYM MODULE specs (the new additive layer): write SPECS, track each spec's STATUS,
-        record OBSERVATIONS/measurements, and launch RESEARCH-RUNS (dispatch a specialist via the
-        existing pw.run_gym / pw.chat and RECORD the run + a reply excerpt onto the spec). Persisted
-        server-side as JSON via gym_specs (writable: $PROMPTWORLD_DATA or ~/.promptworld), exactly
-        like the group-template / profile stores. DISTINCT from the PromptGym agent registry."""
+        """The Gym: a person writes what they want to exist, or to know why it cannot yet; the wizard whose craft it is
+        researches it, once or on a schedule, and writes papers of what was proven. `gym_specs` keeps the records."""
 
         @self.app.get("/api/gym-specs")
         def gym_specs_list(status: str = Query(None), owner: str = Query(None)):
@@ -353,79 +525,51 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
             request = (data.get("request") or "").strip()
             if not request:
                 raise HTTPException(status_code=400, detail="'request' is required")
-            # dispatch the specialist: CEO -> pw.chat (returns the reply string); a gym type ->
-            # pw.run_gym (returns {"reply","type","dir"}). The Gym just RECORDS the run + excerpt.
-            if alias == "ceo":
-                reply = self.pw.chat(request)
-            else:
-                result = self.pw.run_gym(alias, request)
-                reply = result.get("reply")
-            excerpt = (reply or "")[:500]
-            updated = gym_specs.add_run_record(
-                gym_specs.specs_path(), spec_id, alias, request, excerpt
-            )
+            answer = self.pw.ask(alias, request)
+            reply = answer["reply"]
+            updated = gym_specs.add_run_record(gym_specs.specs_path(), spec_id, alias, request, reply[:500])
             return {"spec": updated, "reply": reply}
 
         @self.app.post("/api/gym-specs/{spec_id}/research")
         def gym_specs_research(spec_id: str, data: Dict[str, Any] = Body(default={})):
-            """Run ONE research turn on a spec (this is what the cron fires; also callable directly).
-            Dispatches the spec's assigned agent against GYM_RESEARCH_COR + the stored spec, records
-            the reply as a research PAPER + an observation, and returns the updated spec. The request
-            body is accepted but ignored — the prompt is built from the stored spec, so the cron's
-            POST body is harmless. The 'team' craft cannot be auto-researched (a team must be run by
-            the researcher, not fired as a subagent), so a team-assigned spec is skipped."""
+            """One research turn on a spec, which a schedule asks for and a person may: its wizard's reply is kept as a
+            paper. What the request holds is not read, since the spec says what is researched. A turn that failed is
+            noted as failed and makes no paper."""
             path = gym_specs.specs_path()
             spec = gym_specs.get_spec(path, spec_id)
             if spec is None:
                 raise HTTPException(status_code=404, detail=f"no spec '{spec_id}'")
             agent = spec.get("assigned_agent") or spec.get("owner_alias")
-            if agent == "team":
-                spec = gym_specs.add_observation(
-                    path, spec_id,
-                    text="research skipped: team craft cannot be auto-researched "
-                         "(a team must be run by the researcher)",
-                )
-                return {
-                    "spec": spec,
-                    "skipped": "team craft cannot be auto-researched (a team must be run by the researcher)",
-                }
-            prompt = GYM_RESEARCH_COR + "\n\n## SPEC: " + spec["title"] + "\n\n" + spec.get("body", "")
-            if agent == "ceo":
-                reply = self.pw.chat(prompt)
-            else:
-                reply = self.pw.run_gym(agent, prompt).get("reply")
+            if not self.pw.gym.researches(agent):
+                return {"spec": gym_specs.add_observation(path, spec_id, text=f"research skipped: {NOT_BY_ITSELF}"),
+                        "skipped": NOT_BY_ITSELF}
+            answer = self.pw.ask(agent, GYM_RESEARCH_COR + "\n\n## SPEC: " + spec["title"] + "\n\n" + spec.get("body", ""))
+            if not answer["ok"]:
+                noted = gym_specs.add_observation(path, spec_id, text=f"research by {agent} failed: {answer['reply']}")
+                return {"spec": noted, "paper_added": False, "failed": answer["reply"]}
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-            gym_specs.add_paper(
-                path, spec_id, title=f"{spec['title']} — research {stamp}", body=reply or ""
-            )
-            updated = gym_specs.add_observation(
-                path, spec_id, text=f"research run by {agent} (paper added)"
-            )
+            gym_specs.add_paper(path, spec_id, title=f"{spec['title']} — research {stamp}", body=answer["reply"])
+            updated = gym_specs.add_observation(path, spec_id, text=f"research run by {agent} (paper added)")
             return {"spec": updated, "paper_added": True}
 
         @self.app.post("/api/gym-specs/{spec_id}/schedule")
         def gym_specs_schedule(spec_id: str, data: Dict[str, Any] = Body(default={})):
-            """Start the research loop: persist a CAVE schedule onto the spec, mark it active, and
-            register a CronAutomation that fires .../research at the spec's assigned agent on that
-            schedule. A team-assigned spec cannot be scheduled (a team must be run by the researcher)."""
+            """Starts a spec's research loop: its schedule kept, the spec active, and a job of CAVE's that asks for a
+            research turn each time it is due."""
             path = gym_specs.specs_path()
             spec = gym_specs.get_spec(path, spec_id)
             if spec is None:
                 raise HTTPException(status_code=404, detail=f"no spec '{spec_id}'")
             agent = spec.get("assigned_agent") or spec.get("owner_alias")
-            if agent == "team":
-                raise HTTPException(
-                    status_code=400,
-                    detail="team-assigned specs cannot be scheduled (a team must be run by the researcher)",
-                )
-            schedule = (data.get("schedule") or "every:3600").strip() or "every:3600"
+            if not self.pw.gym.researches(agent):
+                raise HTTPException(status_code=400, detail=NOT_BY_ITSELF)
+            schedule = self._schedule(data.get("schedule") or "every:3600")
             spec = gym_specs.update_spec(path, spec_id, status="active", schedule=schedule)
-            url = f"http://127.0.0.1:{self.port}/api/gym-specs/{spec_id}/research"
             sd = promptworld_automations.schema_dict(
                 name=f"gym-{spec_id}",
                 prompt=spec["title"],
                 alias=agent,
-                loopback_url=url,
+                route=f"/api/gym-specs/{spec_id}/research",
                 schedule=schedule,
                 description=f"Gym research loop for {spec['title']}",
             )
@@ -434,7 +578,7 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
 
         @self.app.post("/api/gym-specs/{spec_id}/schedule/stop")
         def gym_specs_schedule_stop(spec_id: str):
-            """Stop the research loop: remove the spec's CronAutomation and clear its schedule."""
+            """Ends a spec's research loop: its job taken away and its schedule cleared."""
             path = gym_specs.specs_path()
             if gym_specs.get_spec(path, spec_id) is None:
                 raise HTTPException(status_code=404, detail=f"no spec '{spec_id}'")
@@ -476,19 +620,20 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
             except KeyError:
                 raise HTTPException(status_code=404, detail=f"no spec '{spec_id}'")
 
-    def _loopback_url(self, alias: str) -> str:
-        """The PromptWorld HTTP endpoint a cron fires a turn at (loopback). CEO → /api/chat,
-        a gym specialist → /api/gym/{alias}."""
-        base = f"http://127.0.0.1:{self.port}"
-        return f"{base}/api/chat" if alias == "ceo" else f"{base}/api/gym/{alias}"
+    def _route(self, alias: str) -> str:
+        """Where a turn of an agent is asked for."""
+        return "/api/chat" if alias == LEAD else f"/api/gym/{alias}"
+
+    def _schedule(self, schedule=None, interval_seconds=None) -> str:
+        """A schedule as CAVE's clock reads it; one it would never fire, or never stop firing, is answered 400."""
+        try:
+            return promptworld_automations.normalize_schedule(schedule, interval_seconds)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err))
 
     def _register_automation_routes(self):
-        """CRONS + CEO-HEARTBEAT (V2 (f)) — a THIN layer over CAVE's REAL automation engine. PromptWorld
-        is a CAVEAgent, so `pw.automation_registry` is already loaded and CAVEAgent's Heart already runs
-        a 60s tick firing due CronAutomations. These routes only manage that registry (list/create/toggle/
-        fire/delete) + the per-agent heartbeat (a CronAutomation that fires a turn at the agent on an
-        interval). NOTHING here re-implements scheduling. Default schedule = interval ("every:N"), which
-        needs no croniter; a raw cron expression works only if croniter is installed in the image."""
+        """The schedules, each a job of CAVE's that asks for a turn of an agent when it is due; CAVE's own clock, one tick
+        a minute, fires them. An agent's heartbeat is the job named `heartbeat_<alias>`; there is none until it is set."""
         pw = self.pw
         registry = getattr(pw, "automation_registry", None)
 
@@ -510,7 +655,7 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
             name = (data.get("name") or "").strip()
             if not name or not name.replace("_", "").replace("-", "").isalnum():
                 raise HTTPException(status_code=400, detail="'name' required (alnum/_/- only)")
-            alias = (data.get("alias") or "ceo").strip()
+            alias = (data.get("alias") or LEAD).strip()
             if alias not in self._known_aliases():
                 raise HTTPException(status_code=404, detail=f"unknown agent alias: {alias}")
             prompt = (data.get("prompt") or "").strip()
@@ -520,9 +665,8 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                 name,
                 prompt=prompt,
                 alias=alias,
-                loopback_url=self._loopback_url(alias),
-                schedule=data.get("schedule"),
-                interval_seconds=data.get("interval_seconds"),
+                route=self._route(alias),
+                schedule=self._schedule(data.get("schedule"), data.get("interval_seconds")),
                 description=data.get("description", ""),
                 enabled=bool(data.get("enabled", True)),
             )
@@ -554,7 +698,6 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
             ok = promptworld_automations.remove_automation(_reg(), name)
             return {"deleted": ok, "name": name}
 
-        # --- CEO (per-agent) HEARTBEAT = a CronAutomation named heartbeat_{alias} ---
         def _hb_name(alias: str) -> str:
             return f"heartbeat_{alias}"
 
@@ -582,56 +725,41 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                 _hb_name(alias),
                 prompt=prompt,
                 alias=alias,
-                loopback_url=self._loopback_url(alias),
-                interval_seconds=interval,
-                description=f"CEO/agent heartbeat for '{alias}'",
+                route=self._route(alias),
+                schedule=self._schedule(None, interval),
+                description=f"Heartbeat of '{alias}'",
                 enabled=enabled,
             )
             promptworld_automations.register_automation(_reg(), sd)
             return heartbeat_get(alias)
 
     def _known_aliases(self) -> set:
-        """The valid agent aliases (CEO + the gym component types) — used to jail profile writes
-        so an arbitrary alias can't create a stray avatar file."""
-        aliases = {"ceo"}
-        try:
-            aliases |= set(self.pw.gym.types())
-        except Exception:
-            pass
-        return aliases
+        """The names that stand for an agent here."""
+        return {LEAD, *self.pw.gym.types()}
 
     def _register_agent_profile_routes(self):
-        """Per-agent PROFILE (V2 (a)(b)): customizable display name + avatar image, keyed by
-        alias, persisted via agent_profiles ($PROMPTWORLD_DATA / ~/.promptworld). The avatar is
-        uploaded as a base64 data URL in the PUT body (no multipart dep), saved as a real file,
-        and served by GET .../avatar. The prompt is NOT here (V2 (c): edit CLAUDE.md in Monaco)."""
+        """How each agent is shown: the name and picture its user gave it, else the roster's (`agent_personas.json`), read
+        anew at each request. A picture comes as a data URL and is kept as a file."""
         ppath = agent_profiles.profiles_path()
         adir = agent_profiles.avatars_dir()
-        # #48 specialization: persona NAME + AVATAR defaults live in a HOT-RELOADING JSON config
-        # (promptgym/agent_personas.json) + bundled emblems (promptgym/avatars/), NOT baked into code.
-        # The config is read LIVE on each request, so editing it takes effect with no restart; a user's
-        # own profile (set via the editor) always overrides it.
-        personas_json = self.pw.promptworld_dir / "promptgym" / "agent_personas.json"
-        bundled_avatars = self.pw.promptworld_dir / "promptgym" / "avatars"
+        bundled_avatars = self.pw.gym.root / "avatars"
 
-        def _persona(alias: str) -> Dict[str, str]:
-            return agent_profiles.load_personas(personas_json).get(alias, {})
+        def _persona(alias: str) -> Dict[str, Any]:
+            return self.pw.gym.personas().get(alias, {})
 
         def _bundled_avatar(alias: str):
-            """The bundled persona emblem file for an alias (from the live config), or None."""
+            """The roster's picture of an agent, or None."""
             fname = _persona(alias).get("avatar")
             if not fname:
                 return None
-            # jail to the bundled dir (filename only — no path escape)
-            p = (bundled_avatars / Path(fname).name)
+            p = bundled_avatars / Path(fname).name   # its name alone, so never a file elsewhere
             return p if p.exists() else None
 
         def _public(alias: str) -> Dict[str, Any]:
-            """Stored profile -> client shape. Display name + avatar fall back to the live persona
-            config when the user hasn't set their own (user override always wins)."""
+            """An agent as the page shows it."""
             prof = agent_profiles.get_profile(ppath, alias)
             name = prof["display_name"] or (_persona(alias).get("name") or None)
-            af = agent_profiles.avatar_file(adir, alias)          # user-uploaded avatar (wins)
+            af = agent_profiles.avatar_file(adir, alias)
             avatar = None
             if af is not None:
                 try:
@@ -639,7 +767,7 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                 except OSError:
                     mtime = 0
                 avatar = f"/api/agents/{alias}/avatar?v={mtime}"
-            elif _bundled_avatar(alias) is not None:               # else the live persona emblem
+            elif _bundled_avatar(alias) is not None:
                 avatar = f"/api/agents/{alias}/avatar"
             return {"alias": alias, "display_name": name, "avatar": avatar}
 
@@ -658,9 +786,9 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                     agent_profiles.set_profile(ppath, alias, display_name=data.get("display_name"))
                 if "avatar" in data:
                     av = data.get("avatar")
-                    if av:  # a data: URL -> decode + save the image file
+                    if av:
                         agent_profiles.save_avatar(adir, ppath, alias, av)
-                    else:  # null / "" -> clear the avatar
+                    else:
                         agent_profiles.clear_avatar(adir, ppath, alias)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
@@ -670,39 +798,19 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
         def agent_avatar_get(alias: str):
             if alias not in self._known_aliases():
                 raise HTTPException(status_code=404, detail=f"unknown agent alias: {alias}")
-            af = agent_profiles.avatar_file(adir, alias)   # user-uploaded avatar wins
+            af = agent_profiles.avatar_file(adir, alias)
             if af is None:
-                af = _bundled_avatar(alias)                # else the live persona emblem (config)
+                af = _bundled_avatar(alias)
             if af is None:
                 raise HTTPException(status_code=404, detail="no avatar")
             return FileResponse(str(af))
 
     def _mount_frontend(self):
-        """Serve the built assistant-ui frontend (frontend/dist) if present.
-
-        The built SPA is served at "/" (replacing the legacy single-box index.html);
-        its hashed JS/CSS live under dist/assets and are mounted at "/assets" (vite
-        base="./" → the index references ./assets/* which resolves to /assets/* when
-        served at root). /api/* and /ws are explicit routes and are unaffected. If the
-        frontend hasn't been built, "/" falls back to the legacy index.html (handled in
-        serve_dashboard), so the server still boots without a build step.
-        """
-        dist = self.pw.promptworld_dir / "frontend" / "dist"
-        assets = dist / "assets"
-        if assets.is_dir():
-            self.app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
-            logger.info("PromptWorld frontend mounted: /assets -> %s", assets)
-        else:
-            logger.info("PromptWorld frontend not built (no %s); serving legacy index.html", assets)
-        # Self-hosted Monaco editor (min/vs copied into dist/monaco by `npm run build`). Serving it
-        # same-origin at /monaco/vs means the editor loads with NO CDN dependency — so it renders
-        # even when the browser/container cannot reach jsdelivr. monacoSetup.ts points the loader here.
-        monaco = dist / "monaco"
-        if monaco.is_dir():
-            self.app.mount("/monaco", StaticFiles(directory=str(monaco)), name="monaco")
-            logger.info("PromptWorld Monaco self-hosted: /monaco -> %s", monaco)
-        else:
-            logger.info("PromptWorld Monaco dir not built (no %s); editor will 404 its loader", monaco)
+        """The built page's files, the editor's among them, so nothing is loaded from another site. An address the page
+        names is relative, so `./assets/x` is `/assets/x` here."""
+        for name in ("assets", "monaco"):
+            if (DIST / name).is_dir():
+                self.app.mount(f"/{name}", StaticFiles(directory=str(DIST / name)), name=name)
 
     def _register_websocket(self):
         pw = self.pw
@@ -710,14 +818,7 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
         @self.app.websocket("/ws")
         async def websocket_endpoint(ws: WebSocket):
             await ws.accept()
-            # Capture the running server event loop so broadcasts scheduled from worker
-            # threads (the sync /api/chat route + the agent on_event callback) can reach
-            # ws clients via run_coroutine_threadsafe. This endpoint runs ON that loop.
-            import asyncio
-            try:
-                pw._loop = asyncio.get_running_loop()
-            except RuntimeError:
-                pass
+            pw._loop = asyncio.get_running_loop()   # the loop the turns' events are sent on
             pw._ws_clients.add(ws)
             try:
                 while True:
@@ -728,203 +829,110 @@ class PromptWorldHTTPServer(CAVEHTTPServer):
                 pw._ws_clients.discard(ws)
 
     def _register_terminal_ws(self):
-        """A REAL terminal over WebSocket — the universal LOGIN surface.
-
-        /ws/terminal spawns a PTY running interactive `bash` as THIS process's user (the server
-        runs as the non-root `ceo` user in the container), so a user can open the terminal in the
-        SPA and run `claude auth login` — the OAuth flow stores creds in /home/ceo/.claude where
-        `claude -p` (the CEO + specialists) read them. No creds copying; works on every machine.
-
-        Bytes flow both ways: PTY master is registered non-blocking on the event loop
-        (loop.add_reader) → an asyncio.Queue → ws.send_text (ordered); browser keystrokes →
-        os.write(master). A JSON control frame {"type":"resize","cols","rows"} resizes the PTY.
-        """
-        import asyncio
-        import fcntl
-        import json as _json
-        import os
-        import pty
-        import struct
-        import subprocess
-        import termios
+        """`/ws/terminal`: a shell of the server's own user on a terminal of its own, where a person signs Claude Code in
+        (`claude auth login`) and works by hand. What the shell writes is read as it comes and sent in order; what the
+        person types is written to it; `{"type": "resize", "cols", "rows"}` sets its size."""
 
         @self.app.websocket("/ws/terminal")
         async def terminal_ws(ws: WebSocket):
             await ws.accept()
-            master_fd, slave_fd = pty.openpty()
-            env = dict(os.environ)
-            env["TERM"] = "xterm-256color"
-            env.setdefault("HOME", "/home/ceo")
-            home = env.get("HOME", "/")
+            master, slave = pty.openpty()
             try:
-                proc = subprocess.Popen(
-                    ["/bin/bash", "-il"],
-                    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-                    preexec_fn=os.setsid, env=env, cwd=home, close_fds=True,
+                shell = subprocess.Popen(
+                    ["/bin/bash", "-il"], stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+                    start_new_session=True, env={**os.environ, "TERM": "xterm-256color"}, cwd=str(self.pw.promptworld_dir),
                 )
-            except Exception as e:  # noqa: BLE001
+            except OSError as err:
+                os.close(master)
+                await ws.send_text(f"[no shell could be started: {err}]\r\n")
+                return await ws.close()
+            finally:
+                os.close(slave)
+            loop, written = asyncio.get_running_loop(), asyncio.Queue()
+
+            def shell_wrote():
                 try:
-                    await ws.send_text(f"[terminal: failed to start shell: {e}]\r\n")
-                    await ws.close()
-                finally:
-                    os.close(master_fd)
-                    os.close(slave_fd)
-                return
-            os.close(slave_fd)
+                    written.put_nowait(os.read(master, 65536))
+                except OSError:            # the shell has ended
+                    written.put_nowait(b"")
 
-            flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-            fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-            loop = asyncio.get_running_loop()
-            out_q: asyncio.Queue = asyncio.Queue()
+            async def send():
+                decode = codecs.getincrementaldecoder("utf-8")("replace").decode   # a letter may come in two reads
+                while data := await written.get():
+                    await ws.send_text(decode(data))
+                loop.remove_reader(master)
+                await ws.close()
 
-            def _on_readable():
-                try:
-                    data = os.read(master_fd, 65536)
-                except (BlockingIOError, InterruptedError):
-                    return
-                except OSError:
-                    data = b""
-                out_q.put_nowait(data if data else None)  # b"" / EOF -> None sentinel
-
-            loop.add_reader(master_fd, _on_readable)
-
-            async def _sender():
-                while True:
-                    data = await out_q.get()
-                    if data is None:
-                        break
-                    try:
-                        await ws.send_text(data.decode("utf-8", "replace"))
-                    except Exception:  # noqa: BLE001
-                        break
-
-            send_task = asyncio.create_task(_sender())
+            loop.add_reader(master, shell_wrote)
+            sending = asyncio.create_task(send())
             try:
                 while True:
-                    msg = await ws.receive()
-                    if msg.get("type") == "websocket.disconnect":
-                        break
-                    if msg.get("type") != "websocket.receive":
-                        continue
-                    txt = msg.get("text")
-                    if txt is not None:
-                        # control frame: {"type":"resize","cols":N,"rows":M}
-                        if txt.startswith("{") and '"type"' in txt:
-                            try:
-                                obj = _json.loads(txt)
-                                if obj.get("type") == "resize":
-                                    winsz = struct.pack(
-                                        "HHHH", int(obj.get("rows", 24)), int(obj.get("cols", 80)), 0, 0
-                                    )
-                                    fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsz)
-                                    continue
-                            except Exception:  # noqa: BLE001
-                                pass
-                        os.write(master_fd, txt.encode("utf-8"))
-                    elif msg.get("bytes") is not None:
-                        os.write(master_fd, msg["bytes"])
-            except WebSocketDisconnect:
-                pass
-            except Exception:  # noqa: BLE001
+                    typed = await ws.receive_text()
+                    if typed.startswith('{"type":"resize"'):
+                        size = json.loads(typed)
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", int(size["rows"]), int(size["cols"]), 0, 0))
+                    else:
+                        await loop.run_in_executor(None, _write_all, master, typed.encode("utf-8"))
+            except (WebSocketDisconnect, RuntimeError, OSError):   # the page or the shell is gone
                 pass
             finally:
+                sending.cancel()
+                loop.remove_reader(master)
+                os.close(master)           # an interactive shell ends when its terminal does
                 try:
-                    loop.remove_reader(master_fd)
-                except Exception:  # noqa: BLE001
+                    os.killpg(shell.pid, signal.SIGHUP)
+                except ProcessLookupError:
                     pass
-                out_q.put_nowait(None)
-                send_task.cancel()
-                try:
-                    proc.terminate()
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    os.close(master_fd)
-                except Exception:  # noqa: BLE001
-                    pass
+                await loop.run_in_executor(None, _wait_for, shell)
 
     def _register_promptworld_routes(self):
         pw = self.pw
 
-        # === Dashboard === prefer the built assistant-ui SPA; fall back to legacy box.
         @self.app.get("/")
         def serve_dashboard():
-            built = pw.promptworld_dir / "frontend" / "dist" / "index.html"
-            if built.exists():
-                return FileResponse(str(built))
-            index = pw.promptworld_dir / "index.html"
-            if index.exists():
-                return FileResponse(str(index))
-            return {"error": "No index.html found", "dir": str(pw.promptworld_dir)}
+            page = DIST / "index.html"
+            if page.exists():
+                return FileResponse(str(page), headers={"Content-Security-Policy": panels.AROUND})
+            return HTMLResponse("<!doctype html><title>PromptWorld</title><p>The page is not built. In <code>frontend/</code> "
+                                "run <code>npm ci && npm run build</code>, then load this address again.</p>")
 
-        # === PromptWorld health (richer than base /health) ===
         @self.app.get("/api/health")
         def api_health():
+            """What runs here, what its agents run on, and which tome they wield."""
+            provider = settings.provider()
             return {
                 "status": "ok",
                 "type": "promptworld",
                 "dir": str(pw.promptworld_dir),
-                "main_agent": pw.main_agent.__class__.__name__ if pw.main_agent else None,
-                "ceo_session": pw.main_agent.session_id if pw.main_agent else None,
+                "agents": [a["alias"] for a in pw.gym.roster()],
+                "ceo_session": pw.main_agent.session_id,
+                "model": provider["model"],
+                "provider": provider["env"].get("ANTHROPIC_BASE_URL") or "the login Claude Code has",
+                "claude_code": ".".join(map(str, settings.claude_version())) or "does not answer",
+                "tome": tome.standing(),
+                "tools_missing": sorted({name for a in pw.gym.roster() for name in settings.tools_missing(a["alias"])}),
             }
 
-        # === Config ===
+        @self.app.get("/api/agents")
+        def api_agents():
+            """The agents of this instance, the lead first."""
+            return {"agents": pw.gym.roster()}
+
         @self.app.get("/api/config")
         def api_config():
             return {"promptworldDir": str(pw.promptworld_dir), "serverPort": self.port}
 
-        # === CEO CHAT — the round-trip the dashboard posts to ===
-        # POST /api/chat  {"message": "..."}  ->  {"reply": "<engineer-CEO reply>"}
-        # Drives the injected ClaudePMainAgent (claude -p) via send_keys/capture_pane,
-        # exactly as healthworld drove its tmux main_agent.
         @self.app.post("/api/chat")
         def ceo_chat(data: Dict[str, Any]):
-            message = data.get("message", "")
+            message = (data.get("message") or "").strip()
             if not message:
-                return {"error": "message required"}
-            reply = pw.chat(message)
-            pw.broadcast({"type": "chat", "data": {"message": message, "reply": reply}})
-            return {
-                "reply": reply,
-                "alias": "ceo",
-                "session_id": pw.main_agent.session_id if pw.main_agent else None,
-            }
+                raise HTTPException(status_code=400, detail="'message' is required")
+            return {**pw.ask(LEAD, message, str(data.get("by") or "")), "alias": LEAD, "session_id": pw.main_agent.session_id}
 
-        # === Convo registry inspection ===
-        @self.app.get("/api/convos")
-        def list_convos():
-            return pw.main_agent.registry.list() if pw.main_agent else {}
-
-        # === Department registry ===
-        # GET /api/departments -> {"departments": [{"type": ..., "implemented": bool}, ...]}
-        @self.app.get("/api/departments")
-        def list_departments():
-            return pw.departments()
-
-        # === PROMPT department — compile a real prompt artifact to disk ===
-        # POST /api/department/prompt  {"request": "...", "name": "..."}
-        #   -> {"path": "<abs compiled/prompts/<name>.md>", "reply": "<engineer reply>", "ok": <file exists>}
-        # Drives the prompt-engineer convo (a second ClaudePMainAgent alias); the engineer
-        # authors AND writes the artifact itself via its claude -p Write tool.
-        @self.app.post("/api/department/prompt")
-        def compile_prompt(data: Dict[str, Any]):
-            request = data.get("request", "")
-            name = data.get("name", "")
-            if not request or not name:
-                return {"error": "both 'request' and 'name' are required", "ok": False}
-            return pw.compile_prompt(request, name)
-
-        # === PROMPTGYM STANDALONE DISPATCH — the gallery's per-specialist composer POSTs here ===
-        # POST /api/gym/{ctype}  {"request": "..."}  ->  {"reply","type","dir"}
-        # Runs the scoped AIOS specialist IN-PROCESS so its live event stream broadcasts to
-        # /ws TAGGED by component type (the gallery window for that type). Returns its reply.
-        # (Standalone chat with one specialist; the CEO does NOT call this via an MCP tool —
-        # CEO-controls-gym is claude-code-native teams in MVP1 / CAVE injection in MVP2.)
         @self.app.post("/api/gym/{ctype}")
         def run_gym(ctype: str, data: Dict[str, Any]):
-            request = data.get("request", "")
+            request = (data.get("request") or "").strip()
             if not request:
                 raise HTTPException(status_code=400, detail="'request' is required")
-            if ctype not in pw.gym.types():
-                raise HTTPException(status_code=404, detail=f"unknown gym component type: {ctype}")
-            return pw.run_gym(ctype, request)
+            self._agent_for_alias(ctype)
+            return pw.run_gym(ctype, request, str(data.get("by") or ""))

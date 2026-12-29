@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
 /**
- * ProfileEditor — the small per-agent PROFILE page (V2 (a)(b)(c)). A modal reachable from the
+ * ProfileEditor — an agent's profile. A modal reachable from the
  * agent header: edits ONLY the display NAME + AVATAR (image upload, downscaled client-side), and
  * offers an "Edit prompt" button that opens this agent's CLAUDE.md in the Monaco workbench (the
  * prompt is edited DIRECTLY there + @ file-refs — there is NO prompt-block system). Saves to

@@ -11,16 +11,20 @@ import { AgentAvatar } from "./AgentAvatar";
 import { ProfileEditor } from "./ProfileEditor";
 import { useAgentChat, sendMessage, setAgentMessages } from "../chatStore";
 import { useAgentProfile } from "../agentProfiles";
-import { agentLabel, agentColor } from "../agents";
+import { LEAD, agentLabel, agentColor } from "../agents";
+import { whoIn } from "../teamRunsApi";
 
 /**
  * AgentWindow — one chat window for ONE agent (by alias). It is a STATELESS VIEW over the
  * global chatStore: live state (messages + isRunning) and the stream-folding live in the
- * store (per alias, independent of mount), so switching the 3 pages never wipes history and
+ * store (per alias, independent of mount), so switching pages never wipes history and
  * no /ws event is missed while a window is unmounted.
  *
- * The composer's onNew posts to the right endpoint via the store: CEO → /api/chat,
- * a gym specialist → /api/gym/{alias}. The reply always streams back over /ws → the store.
+ * The composer's onNew posts to the right endpoint via the store: the lead's is /api/chat,
+ * a wizard's /api/gym/{alias}. The reply always streams back over /ws → the store.
+ *
+ * In a team run the window is `<alias>@<run>`: it shows what that agent does there, and what is written in it goes to the
+ * run's lead at its next step.
  *
  * `title` + `color` let the GROUP page relabel/recolor a window (per saved template). Defaults
  * come from the agents roster.
@@ -34,12 +38,13 @@ export function AgentWindow({
   title?: string;
   color?: string;
 }) {
-  const isCeo = alias === "ceo";
+  const { who, run } = whoIn(alias); // in a team run: the agent, at work in a session of the run's
+  const isLead = who === LEAD;
   const { messages, isRunning } = useAgentChat(alias);
-  const profile = useAgentProfile(alias);
-  const accent = color || agentColor(alias);
+  const profile = useAgentProfile(who);
+  const accent = color || agentColor(who);
   // title (a Group-template override) wins; else the agent's profile display name; else the roster label
-  const head = title || profile.display_name || agentLabel(alias);
+  const head = title || profile.display_name || agentLabel(who);
   const [profileOpen, setProfileOpen] = useState(false);
   const idle = messages.length === 0 && !isRunning;
 
@@ -63,28 +68,28 @@ export function AgentWindow({
 
   return (
     <div
-      className={"agent-window" + (isCeo ? " agent-ceo" : "") + (isRunning ? " running" : "")}
+      className={"agent-window" + (isLead ? " agent-ceo" : "") + (isRunning ? " running" : "")}
       style={{ ["--agent-accent" as any]: accent }}
     >
       <div className="agent-head">
         <button
           className="agent-identity"
-          onClick={() => setProfileOpen(true)}
-          title={`${head} — edit profile`}
+          onClick={() => run || setProfileOpen(true)}
+          title={run ? `${head}, in the team run ${run}` : `${head} — edit profile`}
         >
-          <AgentAvatar alias={alias} name={title} color={accent} size={22} />
+          <AgentAvatar alias={who} name={title} color={accent} size={22} />
           <span className="agent-name">{head}</span>
         </button>
         {isRunning ? <span className="agent-dot" /> : null}
         <span className="agent-head-spacer" />
-        <ConversationsMenu alias={alias} />
+        {run ? <span className="agent-run">in the team</span> : <ConversationsMenu alias={alias} />}
       </div>
       <AssistantRuntimeProvider runtime={runtime}>
-        <Thread placeholder={`Message ${head}…`} emptyText="" />
+        <Thread placeholder={run ? "Say something to the lead of this run…" : `Message ${head}…`} emptyText="" />
       </AssistantRuntimeProvider>
       {idle && (
         <div className="agent-idle-overlay" aria-hidden="true">
-          <AgentAvatar alias={alias} name={title} color={accent} size={56} />
+          <AgentAvatar alias={who} name={title} color={accent} size={56} />
           <div className="agent-idle-label">{head} — idle</div>
         </div>
       )}

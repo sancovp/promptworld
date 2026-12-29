@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Clock, Play, Power, Plus, Trash2, Repeat } from "lucide-react";
 import { AgentAvatar } from "./AgentAvatar";
-import { ALL_AGENTS, agentLabel } from "../agents";
+import { ALL_AGENTS, LEAD, agentLabel } from "../agents";
 import {
   listAutomations,
   createAutomation,
@@ -17,14 +17,13 @@ import {
 } from "../automationsApi";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { SecondsInput } from "./SecondsInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
 /**
- * CronsPage (V2 (f)) — scheduled automations + per-agent HEARTBEAT, over CAVE's REAL automation engine
- * (the server reuses `pw.automation_registry` + CAVEAgent's 60s Heart tick). Each automation fires a
- * prompt at a target agent on an interval (a real turn). NO mock: create/enable/disable/fire/delete all
- * hit the live registry, and "Fire now" runs it immediately so you can confirm it actually fires.
+ * CronsPage — the schedules: a prompt sent to an agent again and again, by an interval or a cron expression, and each
+ * agent's heartbeat, which is one of them. "Fire now" sends it at once, whatever its schedule.
  */
 function fmtSchedule(s: string): string {
   if (s?.startsWith("every:")) {
@@ -49,7 +48,7 @@ export function CronsPage() {
 
   // create form
   const [name, setName] = useState("");
-  const [target, setTarget] = useState("ceo");
+  const [target, setTarget] = useState(LEAD);
   const [schedMode, setSchedMode] = useState<"interval" | "cron">("interval");
   const [interval, setInterval] = useState(300);
   const [cronExpr, setCronExpr] = useState("0 3 * * *");
@@ -59,7 +58,7 @@ export function CronsPage() {
   const [events, setEvents] = useState<ScheduleEvent[]>([]);
 
   // heartbeat
-  const [hbAlias, setHbAlias] = useState("ceo");
+  const [hbAlias, setHbAlias] = useState(LEAD);
   const [hb, setHb] = useState<Heartbeat | null>(null);
 
   const refresh = useCallback(async () => {
@@ -177,7 +176,7 @@ export function CronsPage() {
       </div>
 
       <div className="crons-body">
-        {/* ---- CEO / per-agent HEARTBEAT ---- */}
+        {/* ---- an agent's HEARTBEAT ---- */}
         <section className="crons-card crons-heartbeat">
           <div className="crons-card-title">
             <Repeat size={14} /> Agent heartbeat
@@ -200,12 +199,7 @@ export function CronsPage() {
             </label>
             <label className="crons-field">
               <span>Interval (s)</span>
-              <Input
-                type="number"
-                className="w-[110px]"
-                value={hb?.interval_seconds ?? 300}
-                onChange={(e) => hb && setHb({ ...hb, interval_seconds: Math.max(10, parseInt(e.target.value || "0", 10) || 300) })}
-              />
+              <SecondsInput value={hb?.interval_seconds ?? 300} onChange={(seconds) => hb && setHb({ ...hb, interval_seconds: seconds })} />
             </label>
             <div className="crons-hb-state">
               <span className={cn("crons-pill", hb?.enabled ? "on" : "off")}>{hb?.enabled ? "ON" : "off"}</span>
@@ -267,7 +261,7 @@ export function CronsPage() {
             {schedMode === "interval" ? (
               <label className="crons-field">
                 <span>Interval (s)</span>
-                <Input type="number" className="w-[110px]" value={interval} onChange={(e) => setInterval(Math.max(10, parseInt(e.target.value || "0", 10) || 300))} />
+                <SecondsInput value={interval} onChange={setInterval} />
               </label>
             ) : (
               <label className="crons-field">

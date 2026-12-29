@@ -1,0 +1,8 @@
+{
+ "_note": "The settings of the instance in the image; a variable given to the container stands over each. The tome is the one a container is started with.",
+ "plugins": {
+  "*": ["/opt/plugins/paia-base-kit"],
+  "ceo": ["/opt/plugins/skilltome"],
+  "cave_team": ["/opt/plugins/cave-teams"]
+ }
+}

@@ -2,7 +2,7 @@ import { useAgentProfile } from "../agentProfiles";
 import { agentColor, agentLabel } from "../agents";
 
 /**
- * AgentAvatar — the per-agent identity circle (V2 (a)). Shows the agent's uploaded avatar image
+ * AgentAvatar — an agent's circle. Shows the agent's uploaded avatar image
  * if it has one, else a colored circle with the first letter of its display name. Reads the live
  * profile store, so it updates the instant a profile is saved anywhere.
  *

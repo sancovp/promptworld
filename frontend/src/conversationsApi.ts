@@ -1,5 +1,5 @@
 /**
- * conversationsApi — the per-agent MULTI-conversation backend (V2 convos-first).
+ * conversationsApi — the per-agent MULTI-conversation backend.
  *
  * Each agent alias owns a LIST of conversations + an ACTIVE pointer. The active one is what
  * /api/chat + /api/gym roll forward. These helpers let the UI browse past conversations, start a

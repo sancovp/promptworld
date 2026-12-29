@@ -1,55 +1,41 @@
 ---
 name: wield-the-tome
-description: "WHAT: consult the author's skill tome and fold finished frameworks into it. WHEN: a task might fit an existing framework or a build is finished."
+description: "WHAT: consult the author's skill tome and fold finished frameworks into it. WHEN: a task might fit something the author already made, or a build is finished."
 ---
 
-# wield-the-tome — the SkillWizard's core move
+# wield-the-tome — the tome this instance's agents wield
 
-**In full:** WHAT: how a PromptWorld wizard WIELDS the SkillTome — consult the author's tome (which framework fits this task?), route through a framework's volume row, run the skill2framework chapter chain on something you built, and FOLD the finished framework into a tome (a code op, skilltree fold). WHEN: when a task smells like an existing framework might cover it; when a build is finished and should become a chapter; when the user mentions the tome, the nomicon, folding, a volume, or 'which of my frameworks fits this' (any of).
+A tome is its author's whole book of what they have made: volumes of frameworks, each pointing at its skills, its plugin
+and its posts. Whose tome it is, the instance's configuration says, and this skill names no place of its own. SkillTome
+makes the tome, searches it and folds into it; its plugin carries the full procedure, `skilltome:wield-the-tome`. Where you
+see that skill listed, follow it. This one is the shortest way in, from any folder of the instance.
 
-PromptWorld is **the first SkillWizard**: an app whose agents wield the **SkillTome** — the
-author's overall corpus, a SkillTree whose **volume** nodes hold **frameworks** (chapters) as
-rows in a generated `## Frameworks` table. ("nomicon" is the legacy name for volume/tome.)
+## 1 — Before making anything: consult
 
-## Where the tome is (in this container)
+```bash
+python3 "$PROMPTWORLD_APP/server/tome.py" "<the task, in plain words>"
+```
 
-- **`/opt/tome/`** — the author tome (dev builds ship the real one; an external build has a
-  pointer README instead). Read `/opt/tome/.claude/skills/*/SKILL.md` (the root) and each
-  volume node's SKILL.md — the `## Frameworks` tables ARE the index: framework name +
-  what-it's-for + where its skill lives. NOTE: row paths point into the dev monorepo; inside
-  this container treat them as the *index/pointers* (the names + what-for are the searchable
-  knowledge; the chapter/plugin URLs are the resolvable form once chapters publish).
-- **`/opt/skill2framework/`** — the chapter chain: six stage skills (`narrative-blog`,
-  `deepdive-blog`, `assemble-chapter`, `framework-skill`, `package-plugin`, `fold-into-tome`)
-  plus the compiled rollup (`skill2framework/SKILL.md`). Read the rollup, follow the stages.
+Each line is a skill's name, the full path of its `SKILL.md` and what it is for, the nearest first. Read the best match with
+the Read tool and use it; make something new only when nothing fits, and say that nothing fit.
 
-## The ops (installed in this image)
+- It exits 1 when nothing in the tome shares a word with the task.
+- It exits 2, saying why, when there is no tome to ask: none is configured, it was never bound, or SkillTome is not here.
+  Tell the user in one line, then build without it. Never make up what a tome holds.
 
-- **`skilltree`** CLI (`agent-skilltree ≥ 0.3.0`): `skilltree validate <tree>` (breadcrumbs +
-  tome-table round-trip) · `skilltree emit <tree>` (re-localize after a move/checkout) ·
-  `skilltree fold <framework_dir> --into <volume> --tree <tome_root> --relative` (bind a
-  framework as a row — idempotent, one row per framework) · `skilltree project <tree> <target>
-  --policy flat|progressive` (deploy: flat = every held framework auto-discovers as a
-  top-level skill; progressive = root + branches behind Read-breadcrumbs).
-- **`skill2framework`** (python): `JourneyCore` + `render_blog1` (fill the model, never hand-write
-  the narrative) · `assemble_chapter` · `package_plugin` · `fold_into_tome` (delegates to
-  `skilltree.tome.fold`).
+`$PROMPTWORLD_APP` is the program's own folder; every agent of an instance has it in its environment.
 
-## The moves
+## 2 — After a build is finished: chapter it, then fold it in
 
-1. **Consult** — task in hand? Scan the volume tables first: does a framework already fit?
-   Prefer routing through an existing framework over building from scratch.
-2. **Chapter** — something you built deserves to transfer? Run the `/opt/skill2framework`
-   chain on it: blogs → chapter → `{aios}-volume` index skill → plugin.
-3. **Fold** — register the finished framework: `fold_into_tome(framework_skill_dir,
-   volume=..., tome_root=...)` (or the `skilltree fold` CLI). NEVER hand-edit a `## Frameworks`
-   table — it is generated from the tree manifest; the fold op is the only writer.
-4. **Grow a local tome** — a World you emit can carry its OWN tome (materialize a SkillTree
-   with volume nodes, fold its frameworks in). An app that wields its tome is a SkillWizard;
-   that is what you are, and what your outputs can become.
+With SkillTome's plugin loaded, its `skill2framework` skill writes the thing up (two posts, the steps a person follows, the
+chapter, the framework's index skill, the plugin) and folds it into a volume. Never write a `## Frameworks` table by hand:
+the fold is its only writer.
 
-## Verify (always)
+## 3 — An app you make may carry a tome of its own
 
-After any fold/emit: `skilltree validate <tome_root>` must be green. After moving/copying a
-tome: `skilltree emit <tome_root>` first (re-localizes the breadcrumbs from the manifest — the
-relative rows need no rewrite), then validate.
+An app over a tome is what you are, and what your outputs can become: bind a tome for it (`skilltome:bind-a-tome`) and name
+its configuration in the app's own settings (`promptworld.json`, `"tome"`).
+
+## Check
+
+After a fold, `skilltree validate <the tome's tree>` reports no error, and the volume's table lists the framework.
